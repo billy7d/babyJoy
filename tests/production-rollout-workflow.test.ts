@@ -7,9 +7,12 @@ import {
   PRODUCTION_WORKER_SCRIPT_NAME,
   ACCESS_LINKS_MIGRATION_FILE,
   SHIPPING_MIGRATION_FILE,
+  STOCK_MIGRATION_FILE,
+  STOCK_ROLLOUT_CONFIRMATION,
   assertAuthoritativeCartSnapshot,
   buildShippingMigrationConfig,
   buildAccessLinksMigrationConfig,
+  buildStockMigrationConfig,
   assertD1DatabaseIdentity,
   assertHistoryAggregateUnchanged,
   assertMigrationAllowlist,
@@ -370,6 +373,61 @@ describe("production rollout workflow safeguards", () => {
     expect(step("Smoke test access-link rollout gate and metadata")).toContain(
       "STOREFRONT_SESSION_REQUIRED",
     );
+  });
+
+  it("giới hạn config kho app vào đúng D1 production và file 0027", () => {
+    const source = parseJsonc(
+      readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"),
+      "wrangler.jsonc",
+    ) as Record<string, any>;
+    const migrationConfig = buildStockMigrationConfig(source);
+    expect(migrationConfig.name).toBe(PRODUCTION_WORKER_SCRIPT_NAME);
+    expect(migrationConfig.env.production.d1_databases).toEqual([
+      expect.objectContaining({
+        database_name: "babyjoy-db",
+        database_id: PRODUCTION_D1_DATABASE_ID,
+        migrations_dir: "stock-migrations",
+      }),
+    ]);
+    expect(STOCK_MIGRATION_FILE).toBe("0027_stock_lots_v1.sql");
+    expect(readFileSync(new URL(`../migrations/${STOCK_MIGRATION_FILE}`, import.meta.url), "utf8")).toContain(
+      "CREATE TABLE stock_lots",
+    );
+    expect(source.env.production.secrets.required).toContain("STOCK_API_KEY");
+    expect(() => buildStockMigrationConfig(source, "../unsafe")).toThrow();
+  });
+
+  it("giữ rollout kho app theo thứ tự secret, preflight, backup, tương thích, migration và smoke", () => {
+    expect(workflow).toContain("- stock_rollout");
+    expect(workflow).toContain("confirm_stock_rollout:");
+    expect(workflow).toContain(STOCK_ROLLOUT_CONFIRMATION);
+    const secret = workflow.indexOf("- name: Verify stock API secret exists on production Worker");
+    const preflight = workflow.indexOf("- name: Read-only stock D1 preflight");
+    const backup = workflow.indexOf("- name: Create and verify stock production D1 backup");
+    const compatibility = workflow.indexOf("- name: Deploy stock rollback-compatible Worker before migration");
+    const migration = workflow.indexOf("- name: Apply only allowlisted stock migration");
+    const postMigration = workflow.indexOf("- name: Verify stock schema, ledger, and foreign keys");
+    const deploy = workflow.indexOf("- name: Deploy production Worker");
+    const smoke = workflow.indexOf("- name: Smoke test stock rollout gate and stock API");
+    expect(secret).toBeGreaterThan(-1);
+    expect(preflight).toBeGreaterThan(secret);
+    expect(backup).toBeGreaterThan(preflight);
+    expect(compatibility).toBeGreaterThan(backup);
+    expect(migration).toBeGreaterThan(compatibility);
+    expect(postMigration).toBeGreaterThan(migration);
+    expect(deploy).toBeGreaterThan(postMigration);
+    expect(smoke).toBeGreaterThan(deploy);
+    expect(step("Validate stock rollout source and confirmation")).toContain("expected_main_sha");
+    expect(step("Verify stock API secret exists on production Worker")).not.toMatch(/secret put STOCK_API_KEY/);
+    expect(step("Read-only stock D1 preflight")).toContain("assertMigrationAllowlist(ledger, [STOCK_MIGRATION_FILE])");
+    expect(step("Recheck stock migration allowlist immediately before apply")).toContain("assertMigrationAllowlist");
+    expect(step("Apply only allowlisted stock migration")).toContain("build/server/wrangler.stock-migration.json");
+    expect(step("Persist tested stock rollback artifact")).toContain("do not drop or reverse migration 0027");
+    expect(step("Create and verify stock production D1 backup")).toContain(
+      "d1 export babyjoy-db --remote --env production --config wrangler.jsonc",
+    );
+    expect(step("Smoke test stock rollout gate and stock API")).toContain("STOREFRONT_SESSION_REQUIRED");
+    expect(step("Deploy production Worker")).toContain('"$ROLLOUT_MODE" = "stock_rollout"');
   });
 
   it("rejects a wrong production D1, migration, schema, or Worker state", () => {
