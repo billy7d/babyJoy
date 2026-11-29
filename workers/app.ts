@@ -182,6 +182,12 @@ import {
   validateVariantTagAssignments,
   VariantTagAssignmentError,
 } from "./tag-groups";
+import {
+  handleStockApi,
+  isStockApiPath,
+  loadStockLinkedVariantIds,
+  syncLinkedStock,
+} from "./stock";
 
 const requestHandler = createRequestHandler(
   () => import("virtual:react-router/server-build"),
@@ -2471,6 +2477,10 @@ async function readAdminProductData(
   const comboConfig = comboSchema && product.productType === "COMBO"
     ? await getComboConfig(id, env)
     : null;
+  const stockLinkedVariantIds = await loadStockLinkedVariantIds(
+    env,
+    variants.results.map((variant) => String(variant.id)),
+  );
   return {
     ...product,
     ...(comboConfig ? { comboConfig } : {}),
@@ -2486,6 +2496,7 @@ async function readAdminProductData(
           ? "SELLING"
           : variant.availability,
       trackInventory: Boolean(variant.trackInventory),
+      stockManagedByApp: stockLinkedVariantIds.has(String(variant.id)),
       availableQuantity: Math.max(
         0,
         Number(variant.stockOnHand ?? 0) - Number(variant.reservedQuantity ?? 0),
@@ -3000,6 +3011,18 @@ async function saveAdminProduct(
       );
     }
   }
+  // Phân loại đã ghép với app kho: tồn kho = tổng các date còn hạn trên app, admin không sửa tay số này.
+  const stockLinkedVariantIds = inventorySchema
+    ? await loadStockLinkedVariantIds(
+        env,
+        existingVariants.results.map((variant) => variant.id),
+      )
+    : new Set<string>();
+  for (const variant of body.variants)
+    if (variant.id && stockLinkedVariantIds.has(variant.id)) {
+      variant.stockOnHand = undefined;
+      variant.trackInventory = true;
+    }
   if (inventorySchema) {
     for (const variant of body.variants) {
       if (!variant.id) continue;
@@ -4678,6 +4701,8 @@ export default {
     try {
       if (isAccessEndpointPath(url.pathname))
         return await handleAccessRequest(request, env);
+      // App kho (quét mã) tự xác thực bằng key riêng, không đi qua Access admin hay cổng storefront.
+      if (isStockApiPath(url.pathname)) return await handleStockApi(request, env);
       if (url.pathname.startsWith("/api/")) {
         let adminAuthorization: AdminAuthorization | undefined;
         let storefrontAuthorization: AccessSessionAuthorization | undefined;
@@ -4764,6 +4789,16 @@ export default {
       console.error(
         JSON.stringify({
           message: "product description asset cleanup failed",
+          errorType: caught instanceof Error ? caught.name : "UNKNOWN",
+        }),
+      );
+    }
+    try {
+      await syncLinkedStock(env, new Date(controller.scheduledTime));
+    } catch (caught) {
+      console.error(
+        JSON.stringify({
+          event: "stock_sync_failed",
           errorType: caught instanceof Error ? caught.name : "UNKNOWN",
         }),
       );

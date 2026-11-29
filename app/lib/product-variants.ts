@@ -21,6 +21,8 @@ export type EditableVariant = {
   stockOnHand: string;
   reservedQuantity?: number;
   availableQuantity?: number;
+  /** Tồn kho do app kho quản lý (tổng các date còn hạn): ô số lượng chỉ đọc. */
+  stockManagedByApp?: boolean;
   tagIds: string[];
   images: Array<ProductImageRecord & { isPrimary: boolean; variantId?: string }>;
 };
@@ -66,6 +68,7 @@ export function toEditableVariant(variant: Variant): EditableVariant {
     stockOnHand: String(variant.stockOnHand ?? 0),
     reservedQuantity: variant.reservedQuantity ?? 0,
     availableQuantity: variant.availableQuantity ?? 0,
+    stockManagedByApp: Boolean(variant.stockManagedByApp),
     tagIds: (variant.tags ?? []).map((tag) => tag.id),
     images: (variant.images ?? []).map((image) => ({ ...image })),
   };
