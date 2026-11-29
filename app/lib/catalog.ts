@@ -31,6 +31,8 @@ export type Variant = {
   stockOnHand?: number;
   reservedQuantity?: number;
   availableQuantity?: number;
+  /** Admin: tồn kho tính từ các date trên app kho, không sửa tay. */
+  stockManagedByApp?: boolean;
   inventoryAvailability?: InventoryAvailability;
   images?: VariantImageRecord[];
   tags?: CatalogTag[];

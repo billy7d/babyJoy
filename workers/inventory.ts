@@ -15,6 +15,7 @@ import {
   sanitizeCronErrorType,
   type CronCleanupMetrics,
 } from "../shared/cron-health";
+import { buildStockConsumeStatements, isStockVersionConflict } from "./stock";
 
 export {
   DEFAULT_CHECKOUT_RESERVATION_MINUTES,
@@ -614,9 +615,38 @@ export async function confirmInventoryOrder(id: string, env: Env) {
     return json({ success: true, id, checkoutState: "CONFIRMED", idempotent: true });
   if (current.checkoutState !== "WAITING_SELLER_CONFIRM")
     return transitionMessage(current.checkoutState);
-  const now = new Date().toISOString();
-  try {
-    await env.DB.batch([
+  let now = new Date().toISOString();
+  for (let attempt = 0; ; attempt++) {
+    now = new Date().toISOString();
+    // Phân loại đã ghép với app kho: trừ luôn các date (gần hết hạn trước) trong cùng transaction.
+    const stockStatements = await buildStockConsumeStatements(env, id, now);
+    try {
+      await confirmBatch(env, id, now, stockStatements);
+      break;
+    } catch (caught) {
+      if (isStockVersionConflict(caught) && attempt < 3) continue;
+      return mapInventoryError(caught) ?? failure("CONFIRM_FAILED", "Chưa thể xác nhận đơn hàng.", 500);
+    }
+  }
+  const after = await readCheckoutRequest(id, env);
+  if (after?.checkoutState === "CONFIRMED")
+    return json({
+      success: true,
+      id,
+      checkoutState: "CONFIRMED",
+      sellerConfirmedAt: now,
+    });
+  if (after) return transitionMessage(after.checkoutState);
+  return failure("ORDER_NOT_FOUND", "Không tìm thấy đơn hàng.", 404);
+}
+
+async function confirmBatch(
+  env: Env,
+  id: string,
+  now: string,
+  stockStatements: D1PreparedStatement[],
+) {
+  await env.DB.batch([
       env.DB.prepare(
         `UPDATE cart_requests
          SET checkout_state = 'CONFIRMED', status = 'CONFIRMED',
@@ -643,20 +673,8 @@ export async function confirmInventoryOrder(id: string, env: Env) {
                AND seller_confirmed_at = ?
            )`,
       ).bind(now, id, id, now),
-    ]);
-  } catch (caught) {
-    return mapInventoryError(caught) ?? failure("CONFIRM_FAILED", "Chưa thể xác nhận đơn hàng.", 500);
-  }
-  const after = await readCheckoutRequest(id, env);
-  if (after?.checkoutState === "CONFIRMED")
-    return json({
-      success: true,
-      id,
-      checkoutState: "CONFIRMED",
-      sellerConfirmedAt: now,
-    });
-  if (after) return transitionMessage(after.checkoutState);
-  return failure("ORDER_NOT_FOUND", "Không tìm thấy đơn hàng.", 404);
+      ...stockStatements,
+  ]);
 }
 
 export async function cancelInventoryOrder(id: string, env: Env) {

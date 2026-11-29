@@ -34,7 +34,7 @@
       "preview_urls": false,
       "triggers": { "crons": ["* * * * *"] },
       "secrets": {
-        "required": ["CART_SHARE_SECRET", "STOREFRONT_ACCESS_SECRET"]
+        "required": ["CART_SHARE_SECRET", "STOREFRONT_ACCESS_SECRET", "STOCK_API_KEY"]
       },
       "routes": [
         { "pattern": "metraphuong.com", "custom_domain": true }
