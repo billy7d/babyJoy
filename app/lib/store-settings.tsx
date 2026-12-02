@@ -86,15 +86,31 @@ export async function saveAdminStoreSettings(
   return parseStoreSettingsResponse(body);
 }
 
-export function StoreSettingsProvider({ children }: { children: React.ReactNode }) {
-  const [settings, setSettings] = useState<StoreSettings>(
-    DEFAULT_STORE_SETTINGS,
+export function StoreSettingsProvider({
+  children,
+  initialSettings,
+}: {
+  children: React.ReactNode;
+  initialSettings?: Partial<StoreSettings> | null;
+}) {
+  const hasInitialSettings = Boolean(
+    initialSettings && isStoreSettings(withStoreSettingsFallback(initialSettings)),
   );
-  const [loading, setLoading] = useState(true);
+  const [settings, setSettings] = useState<StoreSettings>(() =>
+    initialSettings
+      ? withStoreSettingsFallback(initialSettings)
+      : DEFAULT_STORE_SETTINGS,
+  );
+  const [loading, setLoading] = useState(!hasInitialSettings);
   const [error, setError] = useState(false);
   const requestId = useRef(0);
+  const skipInitialFetch = useRef(hasInitialSettings);
 
   useEffect(() => {
+    if (skipInitialFetch.current) {
+      skipInitialFetch.current = false;
+      return;
+    }
     const currentRequest = ++requestId.current;
     void getPublicStoreSettings()
       .then((next) => {

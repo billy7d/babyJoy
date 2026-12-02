@@ -1,6 +1,7 @@
 import { MAX_STORED_IMAGE_BYTES } from "../../shared/images";
 import {
   ImageOptimizationError,
+  createProductThumbnail,
   optimizeProductImage,
   validateProductImageSource,
   type OptimizedProductImage,
@@ -60,5 +61,32 @@ export async function optimizeAndUploadProductImage(
     headers,
     body: optimized.blob,
   });
+
+  if (
+    response.ok &&
+    (options.endpoint === "/api/admin/images" ||
+      options.endpoint === "/api/admin/category-images")
+  ) {
+    try {
+      const payload = (await response.clone().json()) as { key?: unknown };
+      const sourceKey = typeof payload?.key === "string" ? payload.key : null;
+      if (sourceKey) {
+        const thumb = await createProductThumbnail(file);
+        if (thumb) {
+          const thumbHeaders = new Headers(options.headers);
+          thumbHeaders.set("content-type", thumb.mimeType);
+          thumbHeaders.set("x-source-key", sourceKey);
+          await fetch("/api/admin/images/thumb", {
+            method: "POST",
+            headers: thumbHeaders,
+            body: thumb.blob,
+          });
+        }
+      }
+    } catch {
+      // Tạo thumbnail là best-effort; ảnh gốc đã lưu thành công không bị chặn.
+    }
+  }
+
   return { response, optimized };
 }

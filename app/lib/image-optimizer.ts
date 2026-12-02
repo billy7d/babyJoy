@@ -2,7 +2,10 @@ import {
   MAX_IMAGE_LONG_EDGE,
   MAX_SOURCE_IMAGE_BYTES,
   MAX_STORED_IMAGE_BYTES,
+  MAX_THUMBNAIL_BYTES,
   TARGET_IMAGE_BYTES,
+  THUMBNAIL_MAX_EDGE,
+  THUMBNAIL_QUALITY,
   isAllowedImageType,
   type AllowedImageType,
 } from "../../shared/images";
@@ -361,4 +364,46 @@ export async function optimizeProductImage(
     };
 
   throw new ImageOptimizationError("TOO_LARGE");
+}
+
+/** Tạo companion thumbnail Retina 480px WebP best-effort; lỗi trình duyệt trả null để không chặn ảnh gốc. */
+export async function createProductThumbnail(file: File): Promise<{
+  blob: Blob;
+  mimeType: "image/webp";
+  width: number;
+  height: number;
+} | null> {
+  try {
+    validateProductImageSource(file);
+    const originalDimensions = await readImageDimensions(file);
+    if (originalDimensions.width * originalDimensions.height > MAX_IMAGE_DECODE_PIXELS) {
+      return null;
+    }
+    const dimensions = calculateResizedDimensions(
+      originalDimensions.width,
+      originalDimensions.height,
+      THUMBNAIL_MAX_EDGE,
+    );
+    const image = await decodeResizedImage(file, dimensions);
+    const canvas = createCanvas(dimensions.width, dimensions.height);
+    try {
+      drawImageToCanvas(canvas, image, dimensions.width, dimensions.height);
+      for (const quality of [THUMBNAIL_QUALITY, 0.78]) {
+        const blob = await tryEncodeCanvas(canvas, "image/webp", quality);
+        if (blob && blob.type === "image/webp" && blob.size > 0 && blob.size <= MAX_THUMBNAIL_BYTES) {
+          return {
+            blob,
+            mimeType: "image/webp",
+            width: dimensions.width,
+            height: dimensions.height,
+          };
+        }
+      }
+      return null;
+    } finally {
+      closeDecodedImage(image);
+    }
+  } catch {
+    return null;
+  }
 }

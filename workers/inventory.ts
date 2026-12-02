@@ -16,6 +16,7 @@ import {
   type CronCleanupMetrics,
 } from "../shared/cron-health";
 import { buildStockConsumeStatements, isStockVersionConflict } from "./stock";
+import { memoizePositiveSchema } from "./schema-cache";
 
 export {
   DEFAULT_CHECKOUT_RESERVATION_MINUTES,
@@ -262,14 +263,21 @@ export async function saveAdminCheckoutSettings(request: Request, env: Env) {
 
 async function inspectInventorySchema(env: Env) {
   try {
-    const table = await env.DB.prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'inventory_reservations'",
-    ).first<{ name: string }>();
-    if (!table?.name) return { available: false };
-    const column = await env.DB.prepare(
-      "SELECT name FROM pragma_table_info('cart_requests') WHERE name = 'checkout_state'",
-    ).first<{ name: string }>();
-    return { available: Boolean(column?.name) };
+    const available = await memoizePositiveSchema(
+      "inventory",
+      env,
+      async (targetEnv) => {
+        const table = await targetEnv.DB.prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'inventory_reservations'",
+        ).first<{ name: string }>();
+        if (!table?.name) return false;
+        const column = await targetEnv.DB.prepare(
+          "SELECT name FROM pragma_table_info('cart_requests') WHERE name = 'checkout_state'",
+        ).first<{ name: string }>();
+        return Boolean(column?.name);
+      },
+    );
+    return { available };
   } catch (error) {
     return { available: false, error };
   }
@@ -281,10 +289,16 @@ export async function hasInventorySchema(env: Env) {
 
 export async function hasVariantRetirementSchema(env: Env) {
   try {
-    const column = await env.DB.prepare(
-      "SELECT name FROM pragma_table_info('product_variants') WHERE name = 'archived_at'",
-    ).first<{ name: string }>();
-    return Boolean(column?.name);
+    return await memoizePositiveSchema(
+      "variant_retirement",
+      env,
+      async (targetEnv) => {
+        const column = await targetEnv.DB.prepare(
+          "SELECT name FROM pragma_table_info('product_variants') WHERE name = 'archived_at'",
+        ).first<{ name: string }>();
+        return Boolean(column?.name);
+      },
+    );
   } catch {
     // Giữ tương thích với DB chưa apply migration retire variant.
     return false;
@@ -294,25 +308,31 @@ export async function hasVariantRetirementSchema(env: Env) {
 /** Xác nhận migration đã tách FK vận hành khỏi lịch sử trước khi xóa cứng Variant. */
 export async function hasDetachedVariantHistorySchema(env: Env) {
   try {
-    const [reservationColumns, movementColumns, reservationForeignKeys, movementForeignKeys] = await Promise.all([
-      env.DB.prepare(
-        "SELECT name FROM pragma_table_info('inventory_reservations') WHERE name IN ('variant_name_snapshot', 'sku_snapshot')",
-      ).all<{ name: string }>(),
-      env.DB.prepare(
-        "SELECT name FROM pragma_table_info('inventory_movements') WHERE name IN ('variant_name_snapshot', 'sku_snapshot')",
-      ).all<{ name: string }>(),
-      env.DB.prepare(
-        "SELECT on_delete AS onDelete FROM pragma_foreign_key_list('inventory_reservations') WHERE \"table\" = 'product_variants' AND \"from\" = 'variant_id'",
-      ).all<{ onDelete: string }>(),
-      env.DB.prepare(
-        "SELECT on_delete AS onDelete FROM pragma_foreign_key_list('inventory_movements') WHERE \"table\" = 'product_variants' AND \"from\" = 'variant_id'",
-      ).all<{ onDelete: string }>(),
-    ]);
-    const hasSnapshots =
-      reservationColumns.results.length === 2 && movementColumns.results.length === 2;
-    const detached = (rows: Array<{ onDelete: string }>) =>
-      rows.some((row) => row.onDelete.toUpperCase() === "SET NULL");
-    return hasSnapshots && detached(reservationForeignKeys.results) && detached(movementForeignKeys.results);
+    return await memoizePositiveSchema(
+      "detached_variant_history",
+      env,
+      async (targetEnv) => {
+        const [reservationColumns, movementColumns, reservationForeignKeys, movementForeignKeys] = await Promise.all([
+          targetEnv.DB.prepare(
+            "SELECT name FROM pragma_table_info('inventory_reservations') WHERE name IN ('variant_name_snapshot', 'sku_snapshot')",
+          ).all<{ name: string }>(),
+          targetEnv.DB.prepare(
+            "SELECT name FROM pragma_table_info('inventory_movements') WHERE name IN ('variant_name_snapshot', 'sku_snapshot')",
+          ).all<{ name: string }>(),
+          targetEnv.DB.prepare(
+            "SELECT on_delete AS onDelete FROM pragma_foreign_key_list('inventory_reservations') WHERE \"table\" = 'product_variants' AND \"from\" = 'variant_id'",
+          ).all<{ onDelete: string }>(),
+          targetEnv.DB.prepare(
+            "SELECT on_delete AS onDelete FROM pragma_foreign_key_list('inventory_movements') WHERE \"table\" = 'product_variants' AND \"from\" = 'variant_id'",
+          ).all<{ onDelete: string }>(),
+        ]);
+        const hasSnapshots =
+          reservationColumns.results.length === 2 && movementColumns.results.length === 2;
+        const detached = (rows: Array<{ onDelete: string }>) =>
+          rows.some((row) => row.onDelete.toUpperCase() === "SET NULL");
+        return hasSnapshots && detached(reservationForeignKeys.results) && detached(movementForeignKeys.results);
+      },
+    );
   } catch {
     return false;
   }

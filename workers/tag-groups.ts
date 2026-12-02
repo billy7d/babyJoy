@@ -3,6 +3,7 @@ import type {
   CatalogTagGroup,
   TagGroupAssignmentMode,
 } from "../shared/tag-groups";
+import { memoizePositiveSchema } from "./schema-cache";
 
 type TagGroupDbRow = {
   groupId: string;
@@ -70,10 +71,16 @@ export class VariantTagAssignmentError extends Error {
 
 export async function hasTagGroupSchema(env: Env) {
   try {
-    const row = await env.DB.prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'tag_groups'",
-    ).first<{ name: string }>();
-    return Boolean(row?.name);
+    return await memoizePositiveSchema(
+      "tag_groups",
+      env,
+      async (targetEnv) => {
+        const row = await targetEnv.DB.prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'tag_groups'",
+        ).first<{ name: string }>();
+        return Boolean(row?.name);
+      },
+    );
   } catch {
     return false;
   }

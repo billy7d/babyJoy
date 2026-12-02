@@ -15,6 +15,7 @@ import {
   ImageUploadError,
   uploadImmutableProductImage,
 } from "./image-service";
+import { memoizePositiveSchema } from "./schema-cache";
 
 export type ProductDescriptionAssetRow = {
   id: string;
@@ -57,13 +58,21 @@ function normalizeAltText(value: string | null) {
 
 export async function hasProductDescriptionSchema(env: Env) {
   try {
-    const column = await env.DB.prepare(
-      "SELECT name FROM pragma_table_info('products') WHERE name = 'description_content'",
-    ).first<{ name: string }>();
-    const table = await env.DB.prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'product_description_assets'",
-    ).first<{ name: string }>();
-    return Boolean(column?.name && table?.name);
+    return await memoizePositiveSchema(
+      "product_description",
+      env,
+      async (targetEnv) => {
+        const [column, table] = await Promise.all([
+          targetEnv.DB.prepare(
+            "SELECT name FROM pragma_table_info('products') WHERE name = 'description_content'",
+          ).first<{ name: string }>(),
+          targetEnv.DB.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'product_description_assets'",
+          ).first<{ name: string }>(),
+        ]);
+        return Boolean(column?.name && table?.name);
+      },
+    );
   } catch {
     return false;
   }
@@ -71,10 +80,16 @@ export async function hasProductDescriptionSchema(env: Env) {
 
 export async function hasContentPageAssetSchema(env: Env) {
   try {
-    const column = await env.DB.prepare(
-      "SELECT name FROM pragma_table_info('product_description_assets') WHERE name = 'content_page_slug'",
-    ).first<{ name: string }>();
-    return Boolean(column?.name);
+    return await memoizePositiveSchema(
+      "content_page_asset",
+      env,
+      async (targetEnv) => {
+        const column = await targetEnv.DB.prepare(
+          "SELECT name FROM pragma_table_info('product_description_assets') WHERE name = 'content_page_slug'",
+        ).first<{ name: string }>();
+        return Boolean(column?.name);
+      },
+    );
   } catch {
     return false;
   }

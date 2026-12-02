@@ -1,6 +1,8 @@
 import {
   MAX_STORED_IMAGE_BYTES,
+  MAX_THUMBNAIL_BYTES,
   createImmutableImageKey,
+  getThumbnailStorageKey,
   isAllowedImageType,
   isImmutableCategoryImageKey,
   isImmutableProductImageKey,
@@ -143,27 +145,23 @@ export async function validateCategoryImageReference(
     throw new Error("INVALID_IMAGE_REFERENCE");
 }
 
-export async function uploadImmutableProductImage(
+async function putBoundedImageObject(
   request: Request,
   bucket: R2Bucket,
   options: {
-    now?: Date;
-    createUuid?: () => string;
-    purpose?: "product-gallery" | "product-description" | "category-representative";
-  } = {},
+    key: string;
+    contentType: AllowedImageType;
+    maxBytes: number;
+    onlyIfNoneMatch?: boolean;
+  },
 ): Promise<{ key: string }> {
-  const contentType =
-    request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() ??
-    "";
-  if (!isAllowedImageType(contentType))
-    throw new ImageUploadError("UNSUPPORTED_TYPE");
   const contentLengthHeader = request.headers.get("content-length");
   if (contentLengthHeader !== null) {
     const contentLength = Number(contentLengthHeader);
     if (
       !Number.isSafeInteger(contentLength) ||
       contentLength < 0 ||
-      contentLength > MAX_STORED_IMAGE_BYTES
+      contentLength > options.maxBytes
     )
       throw new ImageUploadError("TOO_LARGE");
   }
@@ -186,7 +184,7 @@ export async function uploadImmutableProductImage(
     reader.releaseLock();
     throw new ImageUploadError("EMPTY");
   }
-  if (firstChunk.byteLength > MAX_STORED_IMAGE_BYTES) {
+  if (firstChunk.byteLength > options.maxBytes) {
     try {
       await reader.cancel();
     } catch {
@@ -217,7 +215,7 @@ export async function uploadImmutableProductImage(
         }
         const chunk = toByteChunk(value);
         const nextLength = byteCounter.value + chunk.byteLength;
-        if (nextLength > MAX_STORED_IMAGE_BYTES) {
+        if (nextLength > options.maxBytes) {
           try {
             await reader.cancel();
           } catch {
@@ -247,19 +245,11 @@ export async function uploadImmutableProductImage(
     },
   });
 
-  const now = options.now ?? new Date();
-  const createUuid = options.createUuid ?? (() => crypto.randomUUID());
-  const key = createImmutableImageKey(
-    contentType as AllowedImageType,
-    now,
-    createUuid(),
-    options.purpose,
-  );
   const putOptions = {
-    onlyIf: new Headers({ "if-none-match": "*" }),
+    ...(options.onlyIfNoneMatch ? { onlyIf: new Headers({ "if-none-match": "*" }) } : {}),
     storageClass: "Standard",
     httpMetadata: {
-      contentType,
+      contentType: options.contentType,
       cacheControl: "public, max-age=31536000, immutable",
     },
   } satisfies R2PutOptions;
@@ -281,16 +271,67 @@ export async function uploadImmutableProductImage(
   let uploaded: R2Object | null;
   if (streamPump) {
     try {
-      uploaded = await bucket.put(key, uploadValue, putOptions);
+      uploaded = await bucket.put(options.key, uploadValue, putOptions);
       await streamPump;
     } catch (caught) {
       await streamPump.catch(() => undefined);
       throw caught;
     }
   } else {
-    uploaded = await bucket.put(key, uploadValue, putOptions);
+    uploaded = await bucket.put(options.key, uploadValue, putOptions);
   }
   // Tầng lưu trữ chỉ trả về khóa; API sẽ dựng URL theo môi trường của request.
-  if (uploaded) return { key };
+  if (uploaded) return { key: options.key };
   throw new ImageUploadError("KEY_COLLISION");
+}
+
+export async function uploadImmutableProductImage(
+  request: Request,
+  bucket: R2Bucket,
+  options: {
+    now?: Date;
+    createUuid?: () => string;
+    purpose?: "product-gallery" | "product-description" | "category-representative";
+  } = {},
+): Promise<{ key: string }> {
+  const contentType =
+    request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() ??
+    "";
+  if (!isAllowedImageType(contentType))
+    throw new ImageUploadError("UNSUPPORTED_TYPE");
+  const now = options.now ?? new Date();
+  const createUuid = options.createUuid ?? (() => crypto.randomUUID());
+  const key = createImmutableImageKey(
+    contentType as AllowedImageType,
+    now,
+    createUuid(),
+    options.purpose,
+  );
+  return putBoundedImageObject(request, bucket, {
+    key,
+    contentType: contentType as AllowedImageType,
+    maxBytes: MAX_STORED_IMAGE_BYTES,
+    onlyIfNoneMatch: true,
+  });
+}
+
+/** Lưu companion thumbnail WebP cho ảnh product/category đã upload, không ép if-none-match để hỗ trợ backfill. */
+export async function uploadProductThumbnailImage(
+  request: Request,
+  bucket: R2Bucket,
+  sourceKey: unknown,
+): Promise<{ key: string }> {
+  const thumbKey = getThumbnailStorageKey(sourceKey);
+  if (!thumbKey) throw new ImageUploadError("EMPTY");
+  const contentType =
+    request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() ??
+    "";
+  if (contentType !== "image/webp")
+    throw new ImageUploadError("UNSUPPORTED_TYPE");
+  return putBoundedImageObject(request, bucket, {
+    key: thumbKey,
+    contentType: "image/webp",
+    maxBytes: MAX_THUMBNAIL_BYTES,
+    onlyIfNoneMatch: false,
+  });
 }

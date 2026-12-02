@@ -58,7 +58,7 @@ import {
   type ProductDescriptionDocument,
 } from "../../shared/product-description";
 import type { CatalogTagGroup } from "../../shared/tag-groups";
-import { ProductDescriptionEditor } from "./product-description-editor";
+import { ProductDescriptionEditor } from "./lazy-product-description-editor";
 import {
   CART_CHECKOUT_STATE_LABELS,
   CART_REQUEST_CHANNEL_LABELS,
@@ -151,18 +151,65 @@ export function adminProductMatchesStatus(
   return filter === "ALL" || product.adminStatus === filter;
 }
 
-export function AdminProductsPage() {
-  const [categories, setCategories] = useState<Category[]>([]);
-  const [products, setProducts] = useState<AdminProduct[]>([]);
+const ADMIN_PRODUCTS_CACHE_TTL_MS = 20_000;
+const adminProductsCache = new Map<
+  string,
+  { products: AdminProduct[]; pagination: PaginationMeta; fetchedAt: number }
+>();
+
+export function invalidateAdminProductsCache() {
+  adminProductsCache.clear();
+}
+
+export function AdminProductsPage({
+  initialCategories,
+  initialListing,
+}: {
+  initialCategories?: Category[];
+  initialListing?: { products: AdminProduct[]; pagination: PaginationMeta } | null;
+} = {}) {
+  const defaultProductUrl = buildAdminProductsUrl(1, "", "ALL", "ALL");
+  const [categories, setCategories] = useState<Category[]>(initialCategories ?? []);
+  const [products, setProducts] = useState<AdminProduct[]>(() => {
+    if (initialListing) return initialListing.products;
+    const cached = adminProductsCache.get(defaultProductUrl);
+    if (cached && Date.now() - cached.fetchedAt < ADMIN_PRODUCTS_CACHE_TTL_MS) {
+      return cached.products;
+    }
+    return [];
+  });
   const [statusFilter, setStatusFilter] = useState<AdminProductStatus>("ALL");
   const [productTypeFilter, setProductTypeFilter] = useState<AdminProductType>("ALL");
+  const [queryInput, setQueryInput] = useState("");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
-  const [pagination, setPagination] = useState<PaginationMeta | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [pagination, setPagination] = useState<PaginationMeta | null>(() => {
+    if (initialListing) return initialListing.pagination;
+    const cached = adminProductsCache.get(defaultProductUrl);
+    if (cached && Date.now() - cached.fetchedAt < ADMIN_PRODUCTS_CACHE_TTL_MS) {
+      return cached.pagination;
+    }
+    return null;
+  });
+  const [loading, setLoading] = useState(() => !initialListing && products.length === 0);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const hasSsrListingRef = useRef(Boolean(initialListing));
+  const hasLoadedOnceRef = useRef(Boolean(initialListing) || products.length > 0);
 
   useEffect(() => {
+    if (queryInput === "") {
+      setQuery("");
+      return;
+    }
+    const timer = setTimeout(() => {
+      setQuery(queryInput);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [queryInput]);
+
+  useEffect(() => {
+    if (initialCategories !== undefined) return;
     let cancelled = false;
     void fetch("/api/admin/categories", {
       headers: { accept: "application/json" },
@@ -186,19 +233,48 @@ export function AdminProductsPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [initialCategories]);
 
   useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setLoadError("");
-    setProducts([]);
-    setPagination(null);
     const productUrl = productTypeFilter === "ALL"
       ? buildAdminProductsUrl(page, query, statusFilter)
       : buildAdminProductsUrl(page, query, statusFilter, productTypeFilter);
+
+    if (hasSsrListingRef.current && productUrl === defaultProductUrl && initialListing) {
+      adminProductsCache.set(productUrl, {
+        products: initialListing.products,
+        pagination: initialListing.pagination,
+        fetchedAt: Date.now(),
+      });
+      hasSsrListingRef.current = false;
+      hasLoadedOnceRef.current = true;
+      setLoading(false);
+      setIsRefreshing(false);
+      return;
+    }
+
+    const cached = adminProductsCache.get(productUrl);
+    if (cached && Date.now() - cached.fetchedAt < ADMIN_PRODUCTS_CACHE_TTL_MS) {
+      hasLoadedOnceRef.current = true;
+      setProducts(cached.products);
+      setPagination(cached.pagination);
+      setLoadError("");
+      setLoading(false);
+      setIsRefreshing(false);
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    setLoadError("");
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
+    } else {
+      setIsRefreshing(true);
+    }
     void fetch(productUrl, {
       headers: { accept: "application/json" },
+      signal: controller.signal,
     })
       .then(async (response) => {
         if (!response.ok) throw new Error("ADMIN_PRODUCTS_LOAD_FAILED");
@@ -208,24 +284,38 @@ export function AdminProductsPage() {
         if (cancelled) return;
         const rows = Array.isArray(body.data) ? body.data : [];
         if (!body.pagination) throw new Error("ADMIN_PRODUCTS_INVALID_RESPONSE");
-        setProducts(rows.map(mapAdminProductRow));
+        const mapped = rows.map(mapAdminProductRow);
+        hasLoadedOnceRef.current = true;
+        adminProductsCache.set(productUrl, {
+          products: mapped,
+          pagination: body.pagination,
+          fetchedAt: Date.now(),
+        });
+        setProducts(mapped);
         setPagination(body.pagination);
         if (body.pagination.page !== page) setPage(body.pagination.page);
       })
-      .catch(() => {
-        if (!cancelled) {
+      .catch((error) => {
+        if (cancelled || controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+          return;
+        }
+        if (!hasLoadedOnceRef.current) {
           setProducts([]);
           setPagination(null);
-          setLoadError("Không tải được danh sách sản phẩm từ D1.");
         }
+        setLoadError("Không tải được danh sách sản phẩm từ D1.");
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+          setIsRefreshing(false);
+        }
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [page, query, statusFilter, productTypeFilter]);
+  }, [page, query, statusFilter, productTypeFilter, defaultProductUrl, initialListing]);
   const statusTabs: Array<[AdminProductStatus, string]> = [
     ["ALL", "Tất cả"],
     ["AVAILABLE", "Đang bán"],
@@ -287,16 +377,16 @@ export function AdminProductsPage() {
           <label className="admin-search">
             <Icon>search</Icon>
             <input
-              value={query}
+              value={queryInput}
               onChange={(event) => {
-                setQuery(event.target.value);
+                setQueryInput(event.target.value);
                 setPage(1);
               }}
               placeholder="Tìm kiếm sản phẩm..."
             />
           </label>
         </div>
-        <div className="table-scroll">
+        <div className="table-scroll" style={isRefreshing ? { opacity: 0.65 } : undefined}>
           <table className="admin-products-table">
             <thead>
               <tr>
@@ -322,6 +412,11 @@ export function AdminProductsPage() {
                           <ProductImage
                             product={product}
                             className="table-thumb"
+                            variant="thumb"
+                            width={50}
+                            height={50}
+                            loading="lazy"
+                            decoding="async"
                             alt=""
                           />
                         </td>
@@ -921,6 +1016,7 @@ export function ProductEditorPage() {
     try {
       const result = await task;
       if (result.ok) {
+        invalidateAdminProductsCache();
         setMessage("Đã lưu sản phẩm và liên kết ảnh R2.");
         if (result.created)
           navigate(getProductEditPath(result.id), { replace: true });
@@ -1044,7 +1140,10 @@ export function ProductEditorPage() {
                     const body = (await response.json().catch(() => ({}))) as {
                       error?: { message?: string };
                     };
-                    if (response.ok) navigate("/admin/products");
+                    if (response.ok) {
+                      invalidateAdminProductsCache();
+                      navigate("/admin/products");
+                    }
                     else
                       setMessage(
                         body.error?.message ?? "Chưa thể xóa vĩnh viễn sản phẩm.",

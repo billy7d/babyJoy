@@ -1,4 +1,8 @@
-import { createRequestHandler } from "react-router";
+import { createRequestHandler, RouterContextProvider } from "react-router";
+import {
+  ssrCatalogContext,
+  type SsrCatalogContext,
+} from "../app/lib/ssr-context";
 import {
   mapCartItemSnapshot,
   type CartComboComponentSnapshot,
@@ -13,6 +17,7 @@ import {
   normalizeProductImages,
   normalizeVariantImages,
   uploadImmutableProductImage,
+  uploadProductThumbnailImage,
   validateCategoryImageReference,
   validateAssociatedImages,
 } from "./image-service";
@@ -33,6 +38,7 @@ import {
   getProductImageUrl,
   getProductImageUrlStrategy,
   getPublicImageUrl,
+  getThumbnailStorageKey,
   isImmutableCategoryImageKey,
   isLegacyCategoryImageKey,
   normalizeR2Key,
@@ -151,6 +157,7 @@ import {
 import {
   getAdminStoreSettings,
   getPublicStoreSettings,
+  loadStoreSettings,
   saveAdminStoreSettings,
 } from "./store-settings";
 import { hasVariantMediaSchema } from "./variant-media";
@@ -188,6 +195,10 @@ import {
   loadStockLinkedVariantIds,
   syncLinkedStock,
 } from "./stock";
+import {
+  batchRead,
+  scheduleReadOnlyReservationCleanup,
+} from "./schema-cache";
 
 const requestHandler = createRequestHandler(
   () => import("virtual:react-router/server-build"),
@@ -455,7 +466,7 @@ async function evaluateCart(
   }
 }
 
-async function listCategories(env: Env, includeInactive = false) {
+export async function readCategoriesData(env: Env, includeInactive = false) {
   const result = await env.DB.prepare(
     `SELECT c.id, c.parent_id AS parentId, c.name, c.slug, c.description,
       c.image_key AS imageKey, c.sort_order AS sortOrder, c.is_active AS isActive,
@@ -464,19 +475,21 @@ async function listCategories(env: Env, includeInactive = false) {
      ORDER BY c.sort_order, c.name`,
   ).all<Record<string, unknown>>();
   const imageUrlStrategy = getProductImageUrlStrategy(env.ENVIRONMENT);
-  return json({
-    data: result.results.map((row) => {
-      const imageKey =
-        typeof row.imageKey === "string" ? row.imageKey : null;
-      return {
-        ...row,
-        imageKey,
-        imageUrl: imageKey
-          ? getCategoryImageUrl(imageKey, imageUrlStrategy)
-          : null,
-      };
-    }),
+  return result.results.map((row) => {
+    const imageKey =
+      typeof row.imageKey === "string" ? row.imageKey : null;
+    return {
+      ...row,
+      imageKey,
+      imageUrl: imageKey
+        ? getCategoryImageUrl(imageKey, imageUrlStrategy)
+        : null,
+    };
   });
+}
+
+async function listCategories(env: Env, includeInactive = false) {
+  return json({ data: await readCategoriesData(env, includeInactive) });
 }
 
 async function listBrands(env: Env, includeInactive = false) {
@@ -489,14 +502,17 @@ async function listBrands(env: Env, includeInactive = false) {
 }
 
 async function listTags(env: Env) {
-  const result = await env.DB.prepare(
-    `SELECT id, name, slug, group_type AS groupType, sort_order AS sortOrder,
-      is_active AS isActive
-     FROM tags
-     WHERE is_active = 1
-     ORDER BY sort_order, name`,
-  ).all();
-  return json({ data: result.results, tagGroupsSupported: await hasTagGroupSchema(env) });
+  const [result, tagGroupsSupported] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, name, slug, group_type AS groupType, sort_order AS sortOrder,
+        is_active AS isActive
+       FROM tags
+       WHERE is_active = 1
+       ORDER BY sort_order, name`,
+    ).all(),
+    hasTagGroupSchema(env),
+  ]);
+  return json({ data: result.results, tagGroupsSupported });
 }
 
 async function listPublicTagGroups(env: Env) {
@@ -504,6 +520,75 @@ async function listPublicTagGroups(env: Env) {
     return json({ supported: false, groups: [] });
   const groups = await listTagGroups(env);
   return json({ supported: true, groups });
+}
+
+export async function readCatalogBootstrapData(env: Env) {
+  const tagGroupsSupported = await hasTagGroupSchema(env);
+  const imageUrlStrategy = getProductImageUrlStrategy(env.ENVIRONMENT);
+  const [
+    [categoriesResult, brandsResult, tagsResult],
+    filterGroups,
+    storeSettings,
+  ] = await Promise.all([
+    batchRead(env.DB, [
+      env.DB.prepare(
+        `SELECT c.id, c.parent_id AS parentId, c.name, c.slug, c.description,
+          c.image_key AS imageKey, c.sort_order AS sortOrder, c.is_active AS isActive,
+          (SELECT COUNT(*) FROM product_categories pc WHERE pc.category_id = c.id) AS productCount
+         FROM categories c WHERE c.is_active = 1
+         ORDER BY c.sort_order, c.name`,
+      ),
+      env.DB.prepare(
+        `SELECT id, name, slug, sort_order AS sortOrder, is_active AS isActive
+         FROM brands WHERE is_active = 1
+         ORDER BY sort_order, name`,
+      ),
+      env.DB.prepare(
+        `SELECT id, name, slug, group_type AS groupType, sort_order AS sortOrder,
+          is_active AS isActive
+         FROM tags
+         WHERE is_active = 1
+         ORDER BY sort_order, name`,
+      ),
+    ]),
+    tagGroupsSupported ? listTagGroups(env) : Promise.resolve([]),
+    loadStoreSettings(env).catch(() => null),
+  ]);
+
+  const categories = (
+    (categoriesResult?.results ?? []) as Array<Record<string, unknown>>
+  ).map((row) => {
+    const imageKey = typeof row.imageKey === "string" ? row.imageKey : null;
+    return {
+      ...row,
+      imageKey,
+      imageUrl: imageKey ? getCategoryImageUrl(imageKey, imageUrlStrategy) : null,
+    };
+  });
+
+  return {
+    categories,
+    brands: (brandsResult?.results ?? []) as Array<Record<string, unknown>>,
+    tags: (tagsResult?.results ?? []) as Array<Record<string, unknown>>,
+    tagGroupsSupported,
+    filterGroups,
+    ...(storeSettings
+      ? {
+          storeSettings: {
+            displayName: storeSettings.displayName,
+            contactEmail: storeSettings.contactEmail,
+            contactPhone: storeSettings.contactPhone,
+          },
+        }
+      : {}),
+  };
+}
+
+async function getCatalogBootstrap(env: Env) {
+  return json({
+    success: true,
+    data: await readCatalogBootstrapData(env),
+  });
 }
 
 function tagGroupWriteError(message = "Thông tin nhóm tag chưa hợp lệ.") {
@@ -918,6 +1003,15 @@ type ProductImageRow = {
 type ProductTagRow = { productId: string; name: string; slug: string };
 type ProductCategoryRow = { productId: string; id: string; slug: string; name: string };
 
+function pushToBucket<T>(map: Map<string, T[]>, key: string, item: T) {
+  let list = map.get(key);
+  if (!list) {
+    list = [];
+    map.set(key, list);
+  }
+  list.push(item);
+}
+
 async function hydrateProducts(
   rows: ProductRow[],
   env: Env,
@@ -927,15 +1021,21 @@ async function hydrateProducts(
   if (!rows.length) return [];
   const placeholders = rows.map(() => "?").join(",");
   const ids = rows.map((row) => row.id);
-  const [inventorySchema, variantRetirementSchema, variantMediaSchema] = await Promise.all([
+  const [
+    inventorySchema,
+    variantRetirementSchema,
+    variantMediaSchema,
+    comboSchema,
+    tagGroupSchema,
+    descriptionSchema,
+  ] = await Promise.all([
     hasInventorySchema(env),
     hasVariantRetirementSchema(env),
     hasVariantMediaSchema(env),
+    hasComboSchema(env),
+    hasTagGroupSchema(env),
+    includeDescription ? hasProductDescriptionSchema(env) : Promise.resolve(false),
   ]);
-  const comboSchema = await hasComboSchema(env);
-  const tagGroupSchema = await hasTagGroupSchema(env);
-  const descriptionSchema =
-    includeDescription && (await hasProductDescriptionSchema(env));
   const inventorySelect = inventorySchema
     ? ", track_inventory AS trackInventory, stock_on_hand AS stockOnHand, reserved_quantity AS reservedQuantity"
     : ", 0 AS trackInventory, 0 AS stockOnHand, 0 AS reservedQuantity";
@@ -945,95 +1045,134 @@ async function hydrateProducts(
   const variantPackageSelect = variantMediaSchema
     ? ", package_size AS packageSize"
     : ", '' AS packageSize";
-  const [variants, variantImages, images, tags, categories, variantTags] = await Promise.all([
+
+  const batchStatements: D1PreparedStatement[] = [
     env.DB.prepare(
       `SELECT product_id AS productId, id, name${variantPackageSelect}, sku, price_vnd AS priceVnd, compare_at_price_vnd AS compareAtPriceVnd, availability, sort_order AS sortOrder${inventorySelect} FROM product_variants WHERE product_id IN (${placeholders})${activeVariantWhere} ORDER BY sort_order, id`,
-    )
-      .bind(...ids)
-      .all<ProductVariantRow>(),
-    variantMediaSchema
-      ? env.DB.prepare(
-          `SELECT pvi.variant_id AS variantId, pvi.id, pvi.r2_key AS r2Key,
-            pvi.alt_text AS altText, pvi.sort_order AS sortOrder, pvi.is_primary AS isPrimary
-           FROM product_variant_images pvi
-           JOIN product_variants pv ON pv.id = pvi.variant_id
-           WHERE pv.product_id IN (${placeholders})
-           ORDER BY pvi.variant_id, pvi.is_primary DESC, pvi.sort_order, pvi.created_at, pvi.id`,
-        ).bind(...ids).all<ProductVariantImageRow>()
-      : Promise.resolve({ results: [] as ProductVariantImageRow[] }),
+    ).bind(...ids),
     env.DB.prepare(
       `SELECT product_id AS productId, id, r2_key AS r2Key, alt_text AS altText, sort_order AS sortOrder FROM product_images WHERE product_id IN (${placeholders}) ORDER BY sort_order, created_at`,
-    )
-      .bind(...ids)
-      .all<ProductImageRow>(),
+    ).bind(...ids),
     env.DB.prepare(
       `SELECT pt.product_id AS productId, t.name, t.slug FROM product_tags pt JOIN tags t ON t.id = pt.tag_id WHERE pt.product_id IN (${placeholders}) AND t.is_active = 1 ORDER BY t.sort_order, t.name`,
-    )
-      .bind(...ids)
-      .all<ProductTagRow>(),
+    ).bind(...ids),
     env.DB.prepare(
       `SELECT pc.product_id AS productId, c.id, c.slug, c.name
        FROM product_categories pc JOIN categories c ON c.id = pc.category_id
        WHERE pc.product_id IN (${placeholders}) AND c.is_active = 1
        ORDER BY c.sort_order, c.name`,
-    )
-      .bind(...ids)
-      .all<ProductCategoryRow>(),
-    tagGroupSchema
-      ? env.DB.prepare(
-          `SELECT vt.variant_id AS variantId, t.id, t.name,
-             t.display_name AS displayName, t.slug,
-             tg.id AS groupId, tg.name AS groupName, tg.slug AS groupSlug,
-             t.system_key AS tagSystemKey, tg.system_key AS groupSystemKey,
-             t.sort_order AS tagSortOrder, t.show_badge AS showBadge,
-             t.featured_section_key AS featuredSectionKey
-           FROM variant_tags vt
-           JOIN product_variants tag_variant ON tag_variant.id = vt.variant_id
-           JOIN tags t ON t.id = vt.tag_id
-           JOIN tag_groups tg ON tg.id = t.group_id
-           WHERE tag_variant.product_id IN (${placeholders})
-             AND t.is_active = 1 AND tg.is_active = 1
-           ORDER BY vt.variant_id, tg.sort_order, t.sort_order, t.name, t.id`,
-        )
-          .bind(...ids)
-          .all<ProductVariantTagRow>()
-      : Promise.resolve({ results: [] as ProductVariantTagRow[] }),
-  ]);
-  const descriptionAssetRows = descriptionSchema
-    ? await listProductDescriptionAssets(env, ids, imageUrlStrategy)
+    ).bind(...ids),
+  ];
+
+  let variantImagesIndex = -1;
+  if (variantMediaSchema) {
+    variantImagesIndex = batchStatements.length;
+    batchStatements.push(
+      env.DB.prepare(
+        `SELECT pvi.variant_id AS variantId, pvi.id, pvi.r2_key AS r2Key,
+          pvi.alt_text AS altText, pvi.sort_order AS sortOrder, pvi.is_primary AS isPrimary
+         FROM product_variant_images pvi
+         JOIN product_variants pv ON pv.id = pvi.variant_id
+         WHERE pv.product_id IN (${placeholders})
+         ORDER BY pvi.variant_id, pvi.is_primary DESC, pvi.sort_order, pvi.created_at, pvi.id`,
+      ).bind(...ids),
+    );
+  }
+
+  let variantTagsIndex = -1;
+  if (tagGroupSchema) {
+    variantTagsIndex = batchStatements.length;
+    batchStatements.push(
+      env.DB.prepare(
+        `SELECT vt.variant_id AS variantId, t.id, t.name,
+           t.display_name AS displayName, t.slug,
+           tg.id AS groupId, tg.name AS groupName, tg.slug AS groupSlug,
+           t.system_key AS tagSystemKey, tg.system_key AS groupSystemKey,
+           t.sort_order AS tagSortOrder, t.show_badge AS showBadge,
+           t.featured_section_key AS featuredSectionKey
+         FROM variant_tags vt
+         JOIN product_variants tag_variant ON tag_variant.id = vt.variant_id
+         JOIN tags t ON t.id = vt.tag_id
+         JOIN tag_groups tg ON tg.id = t.group_id
+         WHERE tag_variant.product_id IN (${placeholders})
+           AND t.is_active = 1 AND tg.is_active = 1
+         ORDER BY vt.variant_id, tg.sort_order, t.sort_order, t.name, t.id`,
+      ).bind(...ids),
+    );
+  }
+
+  const comboProductIds = comboSchema
+    ? rows.filter((row) => row.productType === "COMBO").map((row) => row.id)
     : [];
+
+  const [batchResults, descriptionAssetRows, comboConfigs] = await Promise.all([
+    batchRead(env.DB, batchStatements),
+    descriptionSchema
+      ? listProductDescriptionAssets(env, ids, imageUrlStrategy)
+      : Promise.resolve([] as ProductDescriptionAssetRow[]),
+    comboProductIds.length
+      ? getComboConfigs(comboProductIds, env)
+      : Promise.resolve(new Map()),
+  ]);
+
+  const variantRows = (batchResults[0]?.results ?? []) as ProductVariantRow[];
+  const imageRows = (batchResults[1]?.results ?? []) as ProductImageRow[];
+  const tagRows = (batchResults[2]?.results ?? []) as ProductTagRow[];
+  const categoryRows = (batchResults[3]?.results ?? []) as ProductCategoryRow[];
+  const variantImageRows =
+    variantImagesIndex >= 0
+      ? ((batchResults[variantImagesIndex]?.results ?? []) as ProductVariantImageRow[])
+      : [];
+  const variantTagRows =
+    variantTagsIndex >= 0
+      ? ((batchResults[variantTagsIndex]?.results ?? []) as ProductVariantTagRow[])
+      : [];
+
+  const variantsByProduct = new Map<string, ProductVariantRow[]>();
+  for (const row of variantRows) pushToBucket(variantsByProduct, row.productId, row);
+
+  const imagesByProduct = new Map<string, ProductImageRow[]>();
+  for (const row of imageRows) pushToBucket(imagesByProduct, row.productId, row);
+
+  const tagsByProduct = new Map<string, ProductTagRow[]>();
+  for (const row of tagRows) pushToBucket(tagsByProduct, row.productId, row);
+
+  const categoriesByProduct = new Map<string, ProductCategoryRow[]>();
+  for (const row of categoryRows) pushToBucket(categoriesByProduct, row.productId, row);
+
+  const variantImagesByVariant = new Map<string, ProductVariantImageRow[]>();
+  for (const row of variantImageRows) pushToBucket(variantImagesByVariant, row.variantId, row);
+
+  const variantTagsByVariant = new Map<string, ProductVariantTagRow[]>();
+  for (const row of variantTagRows) pushToBucket(variantTagsByVariant, row.variantId, row);
+
   const descriptionAssetsByProduct = new Map<string, ProductDescriptionAssetRow[]>();
   descriptionAssetRows.forEach((asset) => {
     if (!asset.productId) return;
-    const current = descriptionAssetsByProduct.get(asset.productId) ?? [];
-    current.push(asset);
-    descriptionAssetsByProduct.set(asset.productId, current);
+    pushToBucket(descriptionAssetsByProduct, asset.productId, asset);
   });
-  const comboConfigs = comboSchema
-    ? await getComboConfigs(
-        rows
-          .filter((row) => row.productType === "COMBO")
-          .map((row) => row.id),
-        env,
-      )
-    : new Map();
-  return rows.map((product) => ({
-    ...product,
-    ...(comboConfigs.has(product.id)
-      ? { comboConfig: comboConfigs.get(product.id) }
-      : {}),
-    variants: variants.results
-      .filter((variant) => variant.productId === product.id)
-      .map(({ productId: _productId, ...variant }) => ({
+
+  return rows.map((product) => {
+    const productVariants = variantsByProduct.get(product.id) ?? [];
+    const productImages = imagesByProduct.get(product.id) ?? [];
+    const productTags = tagsByProduct.get(product.id) ?? [];
+    const productCategories = categoriesByProduct.get(product.id) ?? [];
+    return {
+      ...product,
+      categorySlug: productCategories[0]?.slug ?? product.categorySlug ?? null,
+      ...(comboConfigs.has(product.id)
+        ? { comboConfig: comboConfigs.get(product.id) }
+        : {}),
+      variants: productVariants.map(({ productId: _productId, ...variant }) => ({
         ...variant,
-        tags: variantTags.results
-          .filter((tag) => tag.variantId === variant.id)
-          .map(({ variantId: _variantId, tagSystemKey, groupSystemKey: _groupSystemKey, ...tag }) => ({
+        tags: (variantTagsByVariant.get(variant.id) ?? []).map(
+          ({ variantId: _variantId, tagSystemKey, groupSystemKey: _groupSystemKey, ...tag }) => ({
             ...tag,
             displayName: tag.displayName ?? tag.name,
             systemKey: tagSystemKey,
             showBadge: Boolean(tag.showBadge),
-          })),
+          }),
+        ),
         status:
           variant.availability === "AVAILABLE"
             ? "SELLING"
@@ -1047,60 +1186,49 @@ async function hydrateProducts(
           Number(variant.stockOnHand ?? 0) - Number(variant.reservedQuantity ?? 0) > 0
             ? "AVAILABLE"
             : "OUT_OF_STOCK",
-        images: variantImages.results
-          .filter((image) => image.variantId === variant.id)
-          .map(({ variantId, isPrimary, ...image }) => ({
+        images: (variantImagesByVariant.get(variant.id) ?? []).map(
+          ({ variantId, isPrimary, ...image }) => ({
             ...image,
             variantId,
             isPrimary: Boolean(isPrimary),
             url: getProductImageUrl(image.r2Key, imageUrlStrategy),
-          })),
+          }),
+        ),
       })),
-    images: images.results
-      .filter((image) => image.productId === product.id)
-      .map(({ productId: _productId, ...image }) => ({
+      images: productImages.map(({ productId: _productId, ...image }) => ({
         ...image,
         url: getProductImageUrl(image.r2Key, imageUrlStrategy),
       })),
-    tagNames: tags.results
-      .filter((tag) => tag.productId === product.id)
-      .map((tag) => tag.name),
-    tagSlugs: tags.results
-      .filter((tag) => tag.productId === product.id)
-      .map((tag) => tag.slug),
-    categories: categories.results
-      .filter((category) => category.productId === product.id)
-      .map(({ productId: _productId, ...category }) => category),
-    categoryIds: categories.results
-      .filter((category) => category.productId === product.id)
-      .map((category) => category.id),
-    categorySlugs: categories.results
-      .filter((category) => category.productId === product.id)
-      .map((category) => category.slug),
-    ...(includeDescription
-      ? (() => {
-          const assets = descriptionAssetsByProduct.get(product.id) ?? [];
-          const content = parseProductDescriptionContent(
-            product.descriptionContent,
-            { assetIds: new Set(assets.map((asset) => asset.id)) },
-          );
-          if (product.descriptionContent && !content)
-            console.error(
-              JSON.stringify({
-                message: "invalid product description content",
-                productId: product.id,
-              }),
+      tagNames: productTags.map((tag) => tag.name),
+      tagSlugs: productTags.map((tag) => tag.slug),
+      categories: productCategories.map(({ productId: _productId, ...category }) => category),
+      categoryIds: productCategories.map((category) => category.id),
+      categorySlugs: productCategories.map((category) => category.slug),
+      ...(includeDescription
+        ? (() => {
+            const assets = descriptionAssetsByProduct.get(product.id) ?? [];
+            const content = parseProductDescriptionContent(
+              product.descriptionContent,
+              { assetIds: new Set(assets.map((asset) => asset.id)) },
             );
-          return {
-            descriptionContent: content,
-            descriptionAssets: mapProductDescriptionAssets(
-              assets,
-              imageUrlStrategy,
-            ),
-          };
-        })()
-      : {}),
-  }));
+            if (product.descriptionContent && !content)
+              console.error(
+                JSON.stringify({
+                  message: "invalid product description content",
+                  productId: product.id,
+                }),
+              );
+            return {
+              descriptionContent: content,
+              descriptionAssets: mapProductDescriptionAssets(
+                assets,
+                imageUrlStrategy,
+              ),
+            };
+          })()
+        : {}),
+    };
+  });
 }
 
 type ProductListStatus = "ALL" | "AVAILABLE" | "OUT_OF_STOCK" | "HIDDEN";
@@ -1376,8 +1504,22 @@ function buildProductListQuery({
   return { whereSql: where.join(" AND "), values, orderSql };
 }
 
-async function listProducts(request: Request, env: Env, includeHidden = false) {
-  const url = new URL(request.url);
+type ProductsPageResult =
+  | {
+      ok: true;
+      data: Awaited<ReturnType<typeof hydrateProducts>> extends Array<infer T>
+        ? Array<T & { matchedVariantId?: string | null }>
+        : never;
+      pagination: ReturnType<typeof buildPaginationMeta>;
+    }
+  | { ok: false; response: Response };
+
+async function readProductsPageData(
+  url: URL,
+  env: Env,
+  includeHidden = false,
+  ctx?: ExecutionContext,
+): Promise<ProductsPageResult> {
   const q = boundedCatalogText(url.searchParams.get("q"));
   const tag = boundedCatalogText(url.searchParams.get("tag"));
   const featuredValue = url.searchParams.get("featured");
@@ -1394,21 +1536,27 @@ async function listProducts(request: Request, env: Env, includeHidden = false) {
     brands === null ||
     (sortValue !== null && sortValue.length > 32)
   )
-    return error(
-      "VALIDATION_ERROR",
-      "Bộ lọc tìm kiếm quá dài hoặc có quá nhiều giá trị.",
-      422,
-    );
+    return {
+      ok: false,
+      response: error(
+        "VALIDATION_ERROR",
+        "Bộ lọc tìm kiếm quá dài hoặc có quá nhiều giá trị.",
+        422,
+      ),
+    };
   if (
     featuredValue !== null &&
     featuredValue !== "" &&
     !isFeaturedCollection(featuredValue)
   )
-    return error(
-      "INVALID_FEATURED_COLLECTION",
-      "Bộ sưu tập nổi bật không hợp lệ.",
-      422,
-    );
+    return {
+      ok: false,
+      response: error(
+        "INVALID_FEATURED_COLLECTION",
+        "Bộ sưu tập nổi bật không hợp lệ.",
+        422,
+      ),
+    };
   const [inventorySchema, variantRetirementSchema, tagGroupSchema, comboSchema] = await Promise.all([
     hasInventorySchema(env),
     hasVariantRetirementSchema(env),
@@ -1419,18 +1567,24 @@ async function listProducts(request: Request, env: Env, includeHidden = false) {
     ? FEATURED_COLLECTIONS[featuredValue as keyof typeof FEATURED_COLLECTIONS]
     : null;
   if (featuredSystemKey && !tagGroupSchema)
-    return error(
-      "FEATURED_COLLECTION_UNAVAILABLE",
-      "Bộ sưu tập nổi bật chưa sẵn sàng trên cơ sở dữ liệu.",
-      409,
-    );
+    return {
+      ok: false,
+      response: error(
+        "FEATURED_COLLECTION_UNAVAILABLE",
+        "Bộ sưu tập nổi bật chưa sẵn sàng trên cơ sở dữ liệu.",
+        409,
+      ),
+    };
   const imageUrlStrategy = getProductImageUrlStrategy(env.ENVIRONMENT);
   const ageValue = url.searchParams.get("age");
   let age: number | null = null;
   if (!tagGroupSchema && ageValue !== null) {
     const parsedAge = Number(ageValue);
     if (!Number.isSafeInteger(parsedAge) || parsedAge < 0 || parsedAge > 240)
-      return error("VALIDATION_ERROR", "Độ tuổi lọc không hợp lệ.", 422);
+      return {
+        ok: false,
+        response: error("VALIDATION_ERROR", "Độ tuổi lọc không hợp lệ.", 422),
+      };
     age = parsedAge;
   }
   let variantTagGroups: string[][] = [];
@@ -1444,12 +1598,15 @@ async function listProducts(request: Request, env: Env, includeHidden = false) {
     for (const tagId of tagIds) {
       const groupId = groupByTagId.get(tagId);
       if (!groupId)
-        return error(
-          "INVALID_TAG_FILTER",
-          "Một lựa chọn bộ lọc không tồn tại hoặc không được hiển thị.",
-          422,
-          { tagId },
-        );
+        return {
+          ok: false,
+          response: error(
+            "INVALID_TAG_FILTER",
+            "Một lựa chọn bộ lọc không tồn tại hoặc không được hiển thị.",
+            422,
+            { tagId },
+          ),
+        };
       const selected = selectedByGroup.get(groupId) ?? [];
       selected.push(tagId);
       selectedByGroup.set(groupId, selected);
@@ -1462,7 +1619,11 @@ async function listProducts(request: Request, env: Env, includeHidden = false) {
     MAX_CATALOG_PAGE,
   );
   const limit = normalizeLimit(url.searchParams.get("limit"));
-  await cleanupExpiredReservations(env);
+  await scheduleReadOnlyReservationCleanup(
+    env,
+    cleanupExpiredReservations,
+    ctx,
+  );
   const query = buildProductListQuery({
     q,
     categories,
@@ -1484,38 +1645,63 @@ async function listProducts(request: Request, env: Env, includeHidden = false) {
     variantTagGroups,
     tagGroupSchema,
   });
-  const count = await env.DB.prepare(
-    `SELECT COUNT(DISTINCT p.id) AS totalItems
+  const countSql = `SELECT COUNT(DISTINCT p.id) AS totalItems
      FROM products p LEFT JOIN brands b ON b.id = p.brand_id
-     WHERE ${query.whereSql}`,
-  )
-    .bind(...query.values)
-    .first<{ totalItems: number }>();
-  const pagination = buildPaginationMeta({
-    totalItems: Number(count?.totalItems ?? 0),
-    requestedPage,
-    limit,
-  });
-  const result = await env.DB.prepare(
-    `SELECT p.id, p.name, p.slug, COALESCE(b.name, p.brand) AS brand,
+     WHERE ${query.whereSql}`;
+  const selectSql = `SELECT p.id, p.name, p.slug, COALESCE(b.name, p.brand) AS brand,
       p.brand_id AS brandId, b.slug AS brandSlug, p.min_age_months AS minAgeMonths,
       p.is_best_seller AS isBestSeller, p.best_seller_rank AS bestSellerRank,
       ${comboSchema ? "COALESCE(p.product_type, 'STANDARD')" : "'STANDARD'"} AS productType,
       ${comboSchema ? "p.base_price_vnd" : "NULL"} AS basePriceVnd,
       p.short_description AS shortDescription,
-      p.description, p.status, p.featured, p.sort_order AS sortOrder,
-      (SELECT c.slug FROM product_categories pc JOIN categories c ON c.id = pc.category_id
-        WHERE pc.product_id = p.id AND c.is_active = 1 ORDER BY c.sort_order, c.id LIMIT 1) AS categorySlug
+      '' AS description, p.status, p.featured, p.sort_order AS sortOrder,
+      NULL AS categorySlug
     FROM products p LEFT JOIN brands b ON b.id = p.brand_id
-    WHERE ${query.whereSql} ORDER BY ${query.orderSql} LIMIT ? OFFSET ?`,
-  )
-    .bind(
-      ...query.values,
-      pagination.limit,
-      (pagination.page - 1) * pagination.limit,
-    )
-    .all<ProductRow>();
-  const products = await hydrateProducts(result.results, env, imageUrlStrategy);
+    WHERE ${query.whereSql} ORDER BY ${query.orderSql} LIMIT ? OFFSET ?`;
+
+  let pagination: ReturnType<typeof buildPaginationMeta>;
+  let productRows: ProductRow[];
+  if (requestedPage === 1) {
+    const [countResult, rowsResult] = await batchRead(env.DB, [
+      env.DB.prepare(countSql).bind(...query.values),
+      env.DB.prepare(selectSql).bind(...query.values, limit, 0),
+    ]);
+    const totalItems = Number(
+      (countResult?.results?.[0] as { totalItems?: number } | undefined)
+        ?.totalItems ?? 0,
+    );
+    pagination = buildPaginationMeta({
+      totalItems,
+      requestedPage,
+      limit,
+    });
+    productRows = (rowsResult?.results ?? []) as ProductRow[];
+  } else {
+    const count = await env.DB.prepare(countSql)
+      .bind(...query.values)
+      .first<{ totalItems: number }>();
+    pagination = buildPaginationMeta({
+      totalItems: Number(count?.totalItems ?? 0),
+      requestedPage,
+      limit,
+    });
+    const result = await env.DB.prepare(selectSql)
+      .bind(
+        ...query.values,
+        pagination.limit,
+        (pagination.page - 1) * pagination.limit,
+      )
+      .all<ProductRow>();
+    productRows = result.results;
+  }
+
+  const products = (await hydrateProducts(
+    productRows,
+    env,
+    imageUrlStrategy,
+  )) as Array<Awaited<ReturnType<typeof hydrateProducts>>[number] & {
+    matchedVariantId?: string | null;
+  }>;
   if (!includeHidden)
     products.forEach((product) => {
       product.variants = product.variants.filter(
@@ -1540,19 +1726,53 @@ async function listProducts(request: Request, env: Env, includeHidden = false) {
       product.matchedVariantId = matchedVariant?.id ?? null;
     });
   } else products.forEach((product) => (product.matchedVariantId = null));
-  return json({ data: products, pagination });
+  return { ok: true, data: products, pagination };
 }
 
-async function getProduct(
+async function listProducts(
+  request: Request,
+  env: Env,
+  includeHidden = false,
+  ctx?: ExecutionContext,
+) {
+  const result = await readProductsPageData(
+    new URL(request.url),
+    env,
+    includeHidden,
+    ctx,
+  );
+  if (!result.ok) return result.response;
+  return json({ data: result.data, pagination: result.pagination });
+}
+
+type ProductBySlugResult =
+  | {
+      ok: true;
+      data: Awaited<ReturnType<typeof hydrateProducts>>[number];
+    }
+  | { ok: false; status: 404 | 422; response: Response };
+
+async function readProductBySlugData(
   slug: string,
   env: Env,
   imageUrlStrategy: ProductImageUrlStrategy,
-) {
+  ctx?: ExecutionContext,
+): Promise<ProductBySlugResult> {
   if (slug.length > MAX_CATALOG_TEXT_LENGTH)
-    return error("VALIDATION_ERROR", "Định danh sản phẩm quá dài.", 422);
-  await cleanupExpiredReservations(env);
-  const descriptionSchema = await hasProductDescriptionSchema(env);
-  const comboSchema = await hasComboSchema(env);
+    return {
+      ok: false,
+      status: 422,
+      response: error("VALIDATION_ERROR", "Định danh sản phẩm quá dài.", 422),
+    };
+  await scheduleReadOnlyReservationCleanup(
+    env,
+    cleanupExpiredReservations,
+    ctx,
+  );
+  const [descriptionSchema, comboSchema] = await Promise.all([
+    hasProductDescriptionSchema(env),
+    hasComboSchema(env),
+  ]);
   const product = await env.DB.prepare(
     `SELECT p.id, p.name, p.slug, COALESCE(b.name, p.brand) AS brand,
       p.brand_id AS brandId, b.slug AS brandSlug, p.min_age_months AS minAgeMonths,
@@ -1562,53 +1782,70 @@ async function getProduct(
       p.short_description AS shortDescription,
       p.description, ${descriptionSchema ? "p.description_content" : "NULL"} AS descriptionContent,
       p.status, p.featured, p.sort_order AS sortOrder,
-      (SELECT c.slug FROM product_categories pc JOIN categories c ON c.id = pc.category_id
-        WHERE pc.product_id = p.id AND c.is_active = 1 ORDER BY c.sort_order LIMIT 1) AS categorySlug
+      NULL AS categorySlug
      FROM products p LEFT JOIN brands b ON b.id = p.brand_id
      WHERE p.slug = ? AND p.status != 'HIDDEN'`,
   )
     .bind(slug)
     .first<ProductRow>();
   if (!product)
-    return error("PRODUCT_NOT_FOUND", "Không tìm thấy sản phẩm.", 404);
-  if (product.productType === "COMBO") {
-    const comboConfig = await getComboConfig(product.id, env);
-    if (!comboConfig) return error("PRODUCT_NOT_FOUND", "Không tìm thấy sản phẩm.", 404);
-  }
+    return {
+      ok: false,
+      status: 404,
+      response: error("PRODUCT_NOT_FOUND", "Không tìm thấy sản phẩm.", 404),
+    };
   const [hydrated] = await hydrateProducts(
     [product],
     env,
     imageUrlStrategy,
     true,
   );
+  if (
+    product.productType === "COMBO" &&
+    !(hydrated as { comboConfig?: unknown }).comboConfig
+  )
+    return {
+      ok: false,
+      status: 404,
+      response: error("PRODUCT_NOT_FOUND", "Không tìm thấy sản phẩm.", 404),
+    };
   hydrated.variants = hydrated.variants.filter(
     (variant) => variant.availability !== "HIDDEN",
   );
-  return json({ data: hydrated });
+  return { ok: true, data: hydrated };
+}
+
+async function getProduct(
+  slug: string,
+  env: Env,
+  imageUrlStrategy: ProductImageUrlStrategy,
+  ctx?: ExecutionContext,
+) {
+  const result = await readProductBySlugData(slug, env, imageUrlStrategy, ctx);
+  if (!result.ok) return result.response;
+  return json({ data: result.data });
 }
 
 type CuratedVariantRow = ProductRow & { featuredVariantId: string };
 
-async function listCuratedVariantSection(
-  env: Env,
-  systemKey: "best_seller" | "must_try",
-  limit = 4,
-) {
+export async function readCuratedVariantsData(env: Env, limit = 4) {
   const tagGroupSchema = await hasTagGroupSchema(env);
-  if (!tagGroupSchema) return [];
-  const variantRetirementSchema = await hasVariantRetirementSchema(env);
-  const productTypeSchema = await hasProductTypeSchema(env);
-  const result = await env.DB.prepare(
-    `SELECT DISTINCT p.id, p.name, p.slug, COALESCE(b.name, p.brand) AS brand,
+  if (!tagGroupSchema)
+    return { supported: false, bestSellers: [] as unknown[], mustTry: [] as unknown[] };
+  const [variantRetirementSchema, productTypeSchema] = await Promise.all([
+    hasVariantRetirementSchema(env),
+    hasProductTypeSchema(env),
+  ]);
+  const cappedLimit = Math.min(Math.max(limit, 1), 12);
+  const curatedQuerySql = `SELECT DISTINCT p.id, p.name, p.slug, COALESCE(b.name, p.brand) AS brand,
        p.brand_id AS brandId, b.slug AS brandSlug, p.min_age_months AS minAgeMonths,
        p.is_best_seller AS isBestSeller, p.best_seller_rank AS bestSellerRank,
        ${productTypeSchema ? "COALESCE(p.product_type, 'STANDARD')" : "'STANDARD'"} AS productType,
        ${productTypeSchema ? "p.base_price_vnd" : "NULL"} AS basePriceVnd,
        p.short_description AS shortDescription,
-       p.description, p.status, p.featured, p.sort_order AS sortOrder,
+       '' AS description, p.status, p.featured, p.sort_order AS sortOrder,
        pv.id AS featuredVariantId,
-       (SELECT c.slug FROM product_categories pc JOIN categories c ON c.id = pc.category_id
-        WHERE pc.product_id = p.id AND c.is_active = 1 ORDER BY c.sort_order, c.id LIMIT 1) AS categorySlug
+       NULL AS categorySlug
      FROM product_variants pv
      JOIN products p ON p.id = pv.product_id
      JOIN variant_tags vt ON vt.variant_id = pv.id
@@ -1622,29 +1859,48 @@ async function listCuratedVariantSection(
        AND pv.availability != 'HIDDEN'
        ${variantRetirementSchema ? "AND pv.archived_at IS NULL" : ""}
      ORDER BY pv.sort_order, pv.id
-     LIMIT ?`,
-  )
-    .bind(systemKey, Math.min(Math.max(limit, 1), 12))
-    .all<CuratedVariantRow>();
-  const products = await hydrateProducts(
-    result.results,
+     LIMIT ?`;
+
+  const [bestSellerResult, mustTryResult] = await batchRead(env.DB, [
+    env.DB.prepare(curatedQuerySql).bind("best_seller", cappedLimit),
+    env.DB.prepare(curatedQuerySql).bind("must_try", cappedLimit),
+  ]);
+  const bestSellerRows = (bestSellerResult?.results ?? []) as CuratedVariantRow[];
+  const mustTryRows = (mustTryResult?.results ?? []) as CuratedVariantRow[];
+
+  const uniqueRowsById = new Map<string, CuratedVariantRow>();
+  for (const row of [...bestSellerRows, ...mustTryRows]) {
+    if (!uniqueRowsById.has(row.id)) uniqueRowsById.set(row.id, row);
+  }
+  const hydratedProducts = await hydrateProducts(
+    [...uniqueRowsById.values()],
     env,
     getProductImageUrlStrategy(env.ENVIRONMENT),
   );
-  return products.map((product, index) => ({
-    ...product,
-    matchedVariantId: result.results[index]?.featuredVariantId ?? null,
-  }));
+  const hydratedById = new Map(
+    hydratedProducts.map((product) => [product.id, product]),
+  );
+  const mapSection = (rows: CuratedVariantRow[]) =>
+    rows
+      .map((row) => {
+        const product = hydratedById.get(row.id);
+        if (!product) return null;
+        return {
+          ...product,
+          matchedVariantId: row.featuredVariantId ?? null,
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+
+  return {
+    supported: true,
+    bestSellers: mapSection(bestSellerRows),
+    mustTry: mapSection(mustTryRows),
+  };
 }
 
 async function listCuratedVariants(env: Env) {
-  if (!(await hasTagGroupSchema(env)))
-    return json({ supported: false, bestSellers: [], mustTry: [] });
-  const [bestSellers, mustTry] = await Promise.all([
-    listCuratedVariantSection(env, "best_seller"),
-    listCuratedVariantSection(env, "must_try"),
-  ]);
-  return json({ supported: true, bestSellers, mustTry });
+  return json(await readCuratedVariantsData(env));
 }
 
 async function hasDatabaseTable(env: Env, tableName: string) {
@@ -1893,6 +2149,30 @@ async function uploadImage(request: Request, env: Env) {
       },
       201,
     );
+  } catch (caught) {
+    return imageUploadErrorResponse(caught);
+  }
+}
+
+async function uploadImageThumbnail(request: Request, env: Env) {
+  const url = new URL(request.url);
+  const rawSourceKey =
+    request.headers.get("x-source-key") ?? url.searchParams.get("sourceKey");
+  const normalizedSourceKey = normalizeR2Key(rawSourceKey);
+  if (!normalizedSourceKey || !getThumbnailStorageKey(normalizedSourceKey)) {
+    return error("VALIDATION_ERROR", "Khóa ảnh gốc không hợp lệ.", 400);
+  }
+  const existingOriginal = await env.PRODUCT_IMAGES.head(normalizedSourceKey);
+  if (!existingOriginal) {
+    return error("IMAGE_NOT_FOUND", "Không tìm thấy ảnh gốc để tạo thumbnail.", 404);
+  }
+  try {
+    const result = await uploadProductThumbnailImage(
+      request,
+      env.PRODUCT_IMAGES,
+      normalizedSourceKey,
+    );
+    return json({ success: true, ...result }, 201);
   } catch (caught) {
     return imageUploadErrorResponse(caught);
   }
@@ -2393,10 +2673,28 @@ async function readAdminProductData(
   id: string,
   env: Env,
   imageUrlStrategy: ProductImageUrlStrategy,
+  ctx?: ExecutionContext,
 ) {
-  await cleanupExpiredReservations(env);
-  const descriptionSchema = await hasProductDescriptionSchema(env);
-  const comboSchema = await hasComboSchema(env);
+  await scheduleReadOnlyReservationCleanup(
+    env,
+    cleanupExpiredReservations,
+    ctx,
+  );
+  const [
+    descriptionSchema,
+    comboSchema,
+    inventorySchema,
+    variantRetirementSchema,
+    variantMediaSchema,
+    tagGroupSchema,
+  ] = await Promise.all([
+    hasProductDescriptionSchema(env),
+    hasComboSchema(env),
+    hasInventorySchema(env),
+    hasVariantRetirementSchema(env),
+    hasVariantMediaSchema(env),
+    hasTagGroupSchema(env),
+  ]);
   const product = await env.DB.prepare(
     `SELECT p.id, p.name, p.slug, COALESCE(b.name, p.brand) AS brand,
       p.brand_id AS brandId, b.slug AS brandSlug, p.min_age_months AS minAgeMonths,
@@ -2411,58 +2709,68 @@ async function readAdminProductData(
     .bind(id)
     .first<Record<string, unknown>>();
   if (!product) return null;
-  const [inventorySchema, variantRetirementSchema, variantMediaSchema] = await Promise.all([
-    hasInventorySchema(env),
-    hasVariantRetirementSchema(env),
-    hasVariantMediaSchema(env),
-  ]);
-  const tagGroupSchema = await hasTagGroupSchema(env);
   const activeVariantWhere = variantRetirementSchema
     ? " AND archived_at IS NULL"
     : "";
-  const variants = await env.DB.prepare(
-    `SELECT id, name, ${variantMediaSchema ? "package_size" : "''"} AS packageSize, sku, price_vnd AS priceVnd, compare_at_price_vnd AS compareAtPriceVnd, availability, sort_order AS sortOrder${inventorySchema
-      ? ", track_inventory AS trackInventory, stock_on_hand AS stockOnHand, reserved_quantity AS reservedQuantity"
-      : ", 0 AS trackInventory, 0 AS stockOnHand, 0 AS reservedQuantity"}
-     FROM product_variants WHERE product_id = ?${activeVariantWhere} ORDER BY sort_order, id`,
-  )
-    .bind(id)
-    .all();
-  const variantTagMap = tagGroupSchema
-    ? await getVariantTagMap(
-        env,
-        variants.results.map((variant) => String(variant.id)),
-        { includeInactive: true },
-      )
-    : new Map();
-  const variantImages = variantMediaSchema
-    ? await env.DB.prepare(
+  const batchStatements: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `SELECT id, name, ${variantMediaSchema ? "package_size" : "''"} AS packageSize, sku, price_vnd AS priceVnd, compare_at_price_vnd AS compareAtPriceVnd, availability, sort_order AS sortOrder${inventorySchema
+        ? ", track_inventory AS trackInventory, stock_on_hand AS stockOnHand, reserved_quantity AS reservedQuantity"
+        : ", 0 AS trackInventory, 0 AS stockOnHand, 0 AS reservedQuantity"}
+       FROM product_variants WHERE product_id = ?${activeVariantWhere} ORDER BY sort_order, id`,
+    ).bind(id),
+    env.DB.prepare(
+      "SELECT category_id AS id FROM product_categories WHERE product_id = ?",
+    ).bind(id),
+    env.DB.prepare(
+      "SELECT tag_id AS id FROM product_tags WHERE product_id = ?",
+    ).bind(id),
+    env.DB.prepare(
+      "SELECT id, r2_key AS r2Key, alt_text AS altText, sort_order AS sortOrder FROM product_images WHERE product_id = ? ORDER BY sort_order, created_at",
+    ).bind(id),
+  ];
+  let variantImagesIndex = -1;
+  if (variantMediaSchema) {
+    variantImagesIndex = batchStatements.length;
+    batchStatements.push(
+      env.DB.prepare(
         `SELECT pvi.variant_id AS variantId, pvi.id, pvi.r2_key AS r2Key,
           pvi.alt_text AS altText, pvi.sort_order AS sortOrder, pvi.is_primary AS isPrimary
          FROM product_variant_images pvi
          JOIN product_variants pv ON pv.id = pvi.variant_id
          WHERE pv.product_id = ?
          ORDER BY pvi.variant_id, pvi.is_primary DESC, pvi.sort_order, pvi.created_at, pvi.id`,
-      ).bind(id).all<ProductVariantImageRow>()
-    : { results: [] as ProductVariantImageRow[] };
-  const categories = await env.DB.prepare(
-    "SELECT category_id AS id FROM product_categories WHERE product_id = ?",
-  )
-    .bind(id)
-    .all();
-  const tags = await env.DB.prepare(
-    "SELECT tag_id AS id FROM product_tags WHERE product_id = ?",
-  )
-    .bind(id)
-    .all();
-  const images = await env.DB.prepare(
-    "SELECT id, r2_key AS r2Key, alt_text AS altText, sort_order AS sortOrder FROM product_images WHERE product_id = ? ORDER BY sort_order, created_at",
-  )
-    .bind(id)
-    .all<Omit<ProductImageRow, "productId">>();
-  const descriptionAssetRows = descriptionSchema
-    ? await listProductDescriptionAssets(env, [id], imageUrlStrategy)
-    : [];
+      ).bind(id),
+    );
+  }
+  const batchResults = await batchRead(env.DB, batchStatements);
+  const variantRows = (batchResults[0]?.results ?? []) as Array<Record<string, unknown>>;
+  const categoryRows = (batchResults[1]?.results ?? []) as Array<{ id: string }>;
+  const tagRows = (batchResults[2]?.results ?? []) as Array<{ id: string }>;
+  const imageRows = (batchResults[3]?.results ?? []) as Array<Omit<ProductImageRow, "productId">>;
+  const variantImageRows =
+    variantImagesIndex >= 0
+      ? ((batchResults[variantImagesIndex]?.results ?? []) as ProductVariantImageRow[])
+      : [];
+
+  const variantIds = variantRows.map((variant) => String(variant.id));
+  const [
+    variantTagMap,
+    descriptionAssetRows,
+    comboConfig,
+    stockLinkedVariantIds,
+  ] = await Promise.all([
+    tagGroupSchema
+      ? getVariantTagMap(env, variantIds, { includeInactive: true })
+      : Promise.resolve(new Map()),
+    descriptionSchema
+      ? listProductDescriptionAssets(env, [id], imageUrlStrategy)
+      : Promise.resolve([] as ProductDescriptionAssetRow[]),
+    comboSchema && product.productType === "COMBO"
+      ? getComboConfig(id, env)
+      : Promise.resolve(null),
+    loadStockLinkedVariantIds(env, variantIds),
+  ]);
   const descriptionContent = parseProductDescriptionContent(
     product.descriptionContent,
     { assetIds: new Set(descriptionAssetRows.map((asset) => asset.id)) },
@@ -2474,13 +2782,6 @@ async function readAdminProductData(
         productId: id,
       }),
     );
-  const comboConfig = comboSchema && product.productType === "COMBO"
-    ? await getComboConfig(id, env)
-    : null;
-  const stockLinkedVariantIds = await loadStockLinkedVariantIds(
-    env,
-    variants.results.map((variant) => String(variant.id)),
-  );
   return {
     ...product,
     ...(comboConfig ? { comboConfig } : {}),
@@ -2489,7 +2790,7 @@ async function readAdminProductData(
       descriptionAssetRows,
       imageUrlStrategy,
     ),
-    variants: variants.results.map((variant) => ({
+    variants: variantRows.map((variant) => ({
       ...variant,
       status:
         variant.availability === "AVAILABLE"
@@ -2502,7 +2803,7 @@ async function readAdminProductData(
         Number(variant.stockOnHand ?? 0) - Number(variant.reservedQuantity ?? 0),
       ),
       tags: variantTagMap.get(String(variant.id)) ?? [],
-      images: variantImages.results
+      images: variantImageRows
         .filter((image) => image.variantId === variant.id)
         .map(({ variantId, isPrimary, ...image }) => ({
           ...image,
@@ -2511,9 +2812,9 @@ async function readAdminProductData(
           url: getProductImageUrl(image.r2Key, imageUrlStrategy),
         })),
     })),
-    categoryIds: categories.results.map((item) => item.id),
-    tagIds: tags.results.map((item) => item.id),
-    images: images.results.map((image) => ({
+    categoryIds: categoryRows.map((item) => item.id),
+    tagIds: tagRows.map((item) => item.id),
+    images: imageRows.map((image) => ({
       ...image,
       url: getProductImageUrl(image.r2Key, imageUrlStrategy),
     })),
@@ -2524,8 +2825,9 @@ async function getAdminProduct(
   id: string,
   env: Env,
   imageUrlStrategy: ProductImageUrlStrategy,
+  ctx?: ExecutionContext,
 ) {
-  const product = await readAdminProductData(id, env, imageUrlStrategy);
+  const product = await readAdminProductData(id, env, imageUrlStrategy, ctx);
   if (!product)
     return error("PRODUCT_NOT_FOUND", "Không tìm thấy sản phẩm.", 404);
   return json({ data: product });
@@ -3823,7 +4125,7 @@ async function cleanupCategoryImageKeys(
   env: Env,
   ctx?: ExecutionContext,
 ) {
-  const managedKeys = [
+  const sourceCategoryKeys = [
     ...new Set(
       keys
         .map((key) => normalizeR2Key(key))
@@ -3832,6 +4134,14 @@ async function cleanupCategoryImageKeys(
             Boolean(key && isImmutableCategoryImageKey(key)),
         ),
     ),
+  ];
+  const managedKeys = [
+    ...new Set([
+      ...sourceCategoryKeys,
+      ...sourceCategoryKeys
+        .map((key) => getThumbnailStorageKey(key))
+        .filter((key): key is string => Boolean(key)),
+    ]),
   ];
   if (!managedKeys.length) return;
 
@@ -4234,6 +4544,8 @@ async function handleApi(
   }
   if (request.method === "GET" && path === "/api/store-settings")
     return getPublicStoreSettings(env);
+  if (request.method === "GET" && path === "/api/catalog-bootstrap")
+    return getCatalogBootstrap(env);
   if (request.method === "GET" && path === "/api/categories")
     return listCategories(env);
   if (request.method === "GET" && path === "/api/tags")
@@ -4248,12 +4560,13 @@ async function handleApi(
     request.method === "GET" &&
     (path === "/api/products" || path === "/api/search")
   )
-    return listProducts(request, env);
+    return listProducts(request, env, false, ctx);
   if (request.method === "GET" && path.startsWith("/api/products/"))
     return getProduct(
       decodeURIComponent(path.slice(14)),
       env,
       getProductImageUrlStrategy(env.ENVIRONMENT),
+      ctx,
     );
   if (request.method === "GET" && path === "/api/checkout-config")
     return checkoutConfigResponse(env);
@@ -4422,6 +4735,7 @@ async function handleApi(
       decodeURIComponent(adminComboMatch[1]),
       env,
       getProductImageUrlStrategy(env.ENVIRONMENT),
+      ctx,
     );
   if ((request.method === "PUT" || request.method === "PATCH") && adminComboMatch)
     return saveAdminComboProduct(request, env, decodeURIComponent(adminComboMatch[1]));
@@ -4483,7 +4797,7 @@ async function handleApi(
   if (request.method === "DELETE" && adminComboItemMatch)
     return deleteAdminComboItem(decodeURIComponent(adminComboItemMatch[1]), env);
   if (request.method === "GET" && path === "/api/admin/products")
-    return listProducts(request, env, true);
+    return listProducts(request, env, true, ctx);
   const productMatch = path.match(/^\/api\/admin\/products\/([^/]+)$/);
   const productDeletePreflightMatch = path.match(
     /^\/api\/admin\/products\/([^/]+)\/delete-preflight$/,
@@ -4498,6 +4812,7 @@ async function handleApi(
       productMatch[1],
       env,
       getProductImageUrlStrategy(env.ENVIRONMENT),
+      ctx,
     );
   if (request.method === "GET" && productDeletePreflightMatch)
     return getProductDeletePreflight(
@@ -4667,6 +4982,8 @@ async function handleApi(
     return retryMessengerDelivery(retryMessengerMatch[1], env);
   if (request.method === "POST" && path === "/api/admin/images")
     return uploadImage(request, env);
+  if (request.method === "POST" && path === "/api/admin/images/thumb")
+    return uploadImageThumbnail(request, env);
   if (
     request.method === "POST" &&
     path === "/api/admin/product-description-assets"
@@ -4693,6 +5010,176 @@ async function handleMedia(path: string, env: Env) {
     `<${getPublicImageUrl(decodeURIComponent(path.slice(7)))}>; rel="alternate"`,
   );
   return new Response(object.body, { headers });
+}
+
+async function handleThumbImage(
+  request: Request,
+  path: string,
+  env: Env,
+  ctx?: ExecutionContext,
+) {
+  let rawKey = "";
+  try {
+    rawKey = decodeURIComponent(path.slice("/img/thumb/".length));
+  } catch {
+    return new Response("Not found", { status: 404 });
+  }
+  const normalizedKey = normalizeR2Key(rawKey);
+  const thumbKey = getThumbnailStorageKey(normalizedKey);
+  if (!normalizedKey || !thumbKey) {
+    return new Response("Not found", { status: 404 });
+  }
+
+  const edgeCache =
+    typeof caches !== "undefined"
+      ? (caches as CacheStorage & { default?: Cache }).default
+      : undefined;
+  const cacheRequest =
+    edgeCache && request.method === "GET"
+      ? new Request(new URL(path, request.url).toString(), { method: "GET" })
+      : undefined;
+
+  if (edgeCache && cacheRequest) {
+    try {
+      const cached = await edgeCache.match(cacheRequest);
+      if (cached) return cached;
+    } catch {
+      // Bỏ qua lỗi đọc Cache API cục bộ/node và đọc trực tiếp từ R2.
+    }
+  }
+
+  const thumbObj = await env.PRODUCT_IMAGES.get(thumbKey);
+  const object = thumbObj ?? (await env.PRODUCT_IMAGES.get(normalizedKey));
+  if (!object) return new Response("Not found", { status: 404 });
+
+  const headers = new Headers();
+  object.writeHttpMetadata(headers);
+  if (thumbObj) {
+    if (!headers.has("content-type")) headers.set("content-type", "image/webp");
+    headers.set("cache-control", "public, max-age=31536000, immutable");
+    headers.set("x-image-variant", "thumb");
+  } else {
+    headers.set("cache-control", "public, max-age=300");
+    headers.set("x-image-variant", "original-fallback");
+  }
+  if (object.httpEtag) headers.set("etag", object.httpEtag);
+
+  const response = new Response(object.body, { status: 200, headers });
+  if (
+    edgeCache &&
+    cacheRequest &&
+    response.status === 200 &&
+    typeof ctx?.waitUntil === "function"
+  ) {
+    try {
+      ctx.waitUntil(edgeCache.put(cacheRequest, response.clone()));
+    } catch {
+      // Cache API put là best-effort.
+    }
+  }
+  return response;
+}
+
+function createSsrCatalogContext(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  gateVerified: boolean,
+) {
+  let bootstrapPromise:
+    | Promise<Awaited<ReturnType<typeof readCatalogBootstrapData>>>
+    | undefined;
+  const getBootstrap = () => {
+    if (!bootstrapPromise) bootstrapPromise = readCatalogBootstrapData(env);
+    return bootstrapPromise;
+  };
+  return {
+    gateVerified,
+    async loadStoreSettings() {
+      try {
+        const settings = await loadStoreSettings(env);
+        return {
+          displayName: settings.displayName,
+          contactEmail: settings.contactEmail,
+          contactPhone: settings.contactPhone,
+        };
+      } catch {
+        return null;
+      }
+    },
+    async loadHome() {
+      const [bootstrap, curated] = await Promise.all([
+        getBootstrap(),
+        readCuratedVariantsData(env),
+      ]);
+      let fallbackFeaturedProducts: unknown[] = [];
+      if (!curated.supported) {
+        const fallbackUrl = new URL("/api/products?limit=24", request.url);
+        const listResult = await readProductsPageData(
+          fallbackUrl,
+          env,
+          false,
+          ctx,
+        );
+        if (listResult.ok) fallbackFeaturedProducts = listResult.data;
+      }
+      return { bootstrap, curated, fallbackFeaturedProducts };
+    },
+    async loadCatalogOnly() {
+      return { bootstrap: await getBootstrap() };
+    },
+    async loadProductList(targetUrl: URL, forcedCategory?: string) {
+      const apiUrl = new URL("/api/products", targetUrl.origin);
+      apiUrl.search = targetUrl.search;
+      if (!apiUrl.searchParams.has("page")) apiUrl.searchParams.set("page", "1");
+      apiUrl.searchParams.set("limit", "24");
+      if (forcedCategory) apiUrl.searchParams.set("category", forcedCategory);
+      const [bootstrap, pageResult] = await Promise.all([
+        getBootstrap(),
+        readProductsPageData(apiUrl, env, false, ctx),
+      ]);
+      return {
+        bootstrap,
+        listing: pageResult.ok
+          ? { data: pageResult.data, pagination: pageResult.pagination }
+          : null,
+      };
+    },
+    async loadProductDetail(slug: string) {
+      const [bootstrap, detailResult] = await Promise.all([
+        getBootstrap(),
+        readProductBySlugData(
+          slug,
+          env,
+          getProductImageUrlStrategy(env.ENVIRONMENT),
+          ctx,
+        ),
+      ]);
+      return {
+        bootstrap,
+        product: detailResult.ok ? detailResult.data : null,
+        notFound: !detailResult.ok && detailResult.status === 404,
+      };
+    },
+    async loadAdminProducts(targetUrl: URL) {
+      const authorization = await authorizeAdminRequest(request, env);
+      if (!authorization.authorized) return null;
+      const apiUrl = new URL("/api/admin/products", targetUrl.origin);
+      apiUrl.search = targetUrl.search;
+      if (!apiUrl.searchParams.has("page")) apiUrl.searchParams.set("page", "1");
+      apiUrl.searchParams.set("limit", "24");
+      const [categories, pageResult] = await Promise.all([
+        readCategoriesData(env, true),
+        readProductsPageData(apiUrl, env, true, ctx),
+      ]);
+      return {
+        categories,
+        listing: pageResult.ok
+          ? { data: pageResult.data, pagination: pageResult.pagination }
+          : null,
+      };
+    },
+  } as SsrCatalogContext;
 }
 
 export default {
@@ -4737,6 +5224,8 @@ export default {
       }
       if (url.pathname.startsWith("/media/"))
         return await handleMedia(url.pathname, env);
+      if (url.pathname.startsWith("/img/thumb/"))
+        return await handleThumbImage(request, url.pathname, env, ctx);
       const protectedHtml =
         isStorefrontProtectedHtmlPath(url.pathname) &&
         isStorefrontAccessGateEnabled(env);
@@ -4750,7 +5239,14 @@ export default {
           return storefrontAccessRequiredRedirect(request, true);
         }
       }
-      const response = await requestHandler(request);
+      const gateVerified =
+        Boolean(protectedHtml) || !isStorefrontAccessGateEnabled(env);
+      const routerContext = new RouterContextProvider();
+      routerContext.set(
+        ssrCatalogContext,
+        createSsrCatalogContext(request, env, ctx, gateVerified),
+      );
+      const response = await requestHandler(request, routerContext);
       if (/^\/c\/[^/]+$/.test(url.pathname)) {
         const headers = new Headers(response.headers);
         headers.set("x-robots-tag", "noindex, nofollow, noarchive");

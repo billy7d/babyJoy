@@ -8,6 +8,7 @@ import {
 } from "../shared/combos";
 import { getPublicImageUrl } from "../shared/images";
 import { hasInventorySchema } from "./inventory";
+import { batchRead, memoizePositiveSchema } from "./schema-cache";
 import { hasVariantMediaSchema } from "./variant-media";
 
 type ComboConfigRow = {
@@ -57,26 +58,28 @@ export type ComboRevalidationResult = {
 
 export async function hasComboSchema(env: Env) {
   try {
-    const [table, typeColumn, priceColumn, comparePriceColumn] = await Promise.all([
-      env.DB.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'combo_configs'",
-      ).first<{ name: string }>(),
-      env.DB.prepare(
-        "SELECT name FROM pragma_table_info('products') WHERE name = 'product_type'",
-      ).first<{ name: string }>(),
-      env.DB.prepare(
-        "SELECT name FROM pragma_table_info('products') WHERE name = 'base_price_vnd'",
-      ).first<{ name: string }>(),
-      env.DB.prepare(
-        "SELECT name FROM pragma_table_info('combo_configs') WHERE name = 'compare_at_price_vnd'",
-      ).first<{ name: string }>(),
-    ]);
-    return Boolean(
-      table?.name &&
-      typeColumn?.name &&
-      priceColumn?.name &&
-      comparePriceColumn?.name
-    );
+    return await memoizePositiveSchema("combo", env, async (targetEnv) => {
+      const [table, typeColumn, priceColumn, comparePriceColumn] = await Promise.all([
+        targetEnv.DB.prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'combo_configs'",
+        ).first<{ name: string }>(),
+        targetEnv.DB.prepare(
+          "SELECT name FROM pragma_table_info('products') WHERE name = 'product_type'",
+        ).first<{ name: string }>(),
+        targetEnv.DB.prepare(
+          "SELECT name FROM pragma_table_info('products') WHERE name = 'base_price_vnd'",
+        ).first<{ name: string }>(),
+        targetEnv.DB.prepare(
+          "SELECT name FROM pragma_table_info('combo_configs') WHERE name = 'compare_at_price_vnd'",
+        ).first<{ name: string }>(),
+      ]);
+      return Boolean(
+        table?.name &&
+        typeColumn?.name &&
+        priceColumn?.name &&
+        comparePriceColumn?.name
+      );
+    });
   } catch {
     return false;
   }
@@ -84,10 +87,16 @@ export async function hasComboSchema(env: Env) {
 
 export async function hasProductTypeSchema(env: Env) {
   try {
-    const column = await env.DB.prepare(
-      "SELECT name FROM pragma_table_info('products') WHERE name = 'product_type'",
-    ).first<{ name: string }>();
-    return Boolean(column?.name);
+    return await memoizePositiveSchema(
+      "product_type",
+      env,
+      async (targetEnv) => {
+        const column = await targetEnv.DB.prepare(
+          "SELECT name FROM pragma_table_info('products') WHERE name = 'product_type'",
+        ).first<{ name: string }>();
+        return Boolean(column?.name);
+      },
+    );
   } catch {
     return false;
   }
@@ -275,13 +284,71 @@ export async function getComboConfigs(
   env: Env,
 ) {
   const map = new Map<string, ComboConfig>();
-  if (!productIds.length || !(await hasComboSchema(env))) return map;
-  await Promise.all(
-    [...new Set(productIds)].map(async (productId) => {
-      const config = await getComboConfig(productId, env);
-      if (config) map.set(productId, config);
-    }),
-  );
+  const uniqueIds = [...new Set(productIds)];
+  if (!uniqueIds.length || !(await hasComboSchema(env))) return map;
+  const [variantMediaSchema, inventorySchema] = await Promise.all([
+    hasVariantMediaSchema(env),
+    hasInventorySchema(env),
+  ]);
+  const placeholders = uniqueIds.map(() => "?").join(",");
+  const imageSelect = variantMediaSchema
+    ? `COALESCE(
+         (SELECT r2_key FROM product_variant_images pvi
+          WHERE pvi.variant_id = v.id
+          ORDER BY pvi.is_primary DESC, pvi.sort_order, pvi.created_at, pvi.id LIMIT 1),
+         (SELECT r2_key FROM product_images pi
+          WHERE pi.product_id = v.product_id
+          ORDER BY pi.sort_order, pi.created_at, pi.id LIMIT 1)
+       )`
+    : `(SELECT r2_key FROM product_images pi
+        WHERE pi.product_id = v.product_id
+        ORDER BY pi.sort_order, pi.created_at, pi.id LIMIT 1)`;
+  const packageSelect = variantMediaSchema ? "v.package_size" : "''";
+  const inventorySelect = inventorySchema
+    ? "v.track_inventory AS trackInventory, v.stock_on_hand AS stockOnHand, v.reserved_quantity AS reservedQuantity"
+    : "0 AS trackInventory, 0 AS stockOnHand, 0 AS reservedQuantity";
+
+  const [configResult, groupResult] = await batchRead(env.DB, [
+    env.DB.prepare(
+      `SELECT product_id AS productId, group_mode AS groupMode,
+         config_version AS configVersion,
+         compare_at_price_vnd AS compareAtPriceVnd,
+         created_at AS configCreatedAt, updated_at AS configUpdatedAt
+       FROM combo_configs WHERE product_id IN (${placeholders})`,
+    ).bind(...uniqueIds),
+    env.DB.prepare(
+      `SELECT g.id AS groupId, g.combo_product_id AS comboProductId,
+         g.name AS groupName, g.description AS groupDescription,
+         g.selection_type AS selectionType, g.min_select AS minSelect,
+         g.max_select AS maxSelect, g.display_order AS groupDisplayOrder,
+         g.created_at AS groupCreatedAt, g.updated_at AS groupUpdatedAt,
+         i.id AS itemId, i.variant_id AS variantId, i.fixed_quantity AS fixedQuantity,
+         i.min_quantity AS minQuantity, i.max_quantity AS maxQuantity,
+         i.price_adjustment AS priceAdjustment, i.display_order AS itemDisplayOrder,
+         v.product_id AS productId, p.name AS productName, v.name AS variantName,
+         ${packageSelect} AS packageSize, v.sku, v.availability,
+         ${inventorySelect}, ${imageSelect} AS imageKey
+       FROM combo_groups g
+       LEFT JOIN combo_group_items i ON i.group_id = g.id
+       LEFT JOIN product_variants v ON v.id = i.variant_id
+       LEFT JOIN products p ON p.id = v.product_id
+       WHERE g.combo_product_id IN (${placeholders})
+       ORDER BY g.combo_product_id, g.display_order, g.id, i.display_order, i.id`,
+    ).bind(...uniqueIds),
+  ]);
+
+  const rowsByProduct = new Map<string, ComboGroupRow[]>();
+  for (const row of (groupResult?.results ?? []) as ComboGroupRow[]) {
+    const bucket = rowsByProduct.get(row.comboProductId) ?? [];
+    bucket.push(row);
+    rowsByProduct.set(row.comboProductId, bucket);
+  }
+  for (const config of (configResult?.results ?? []) as ComboConfigRow[]) {
+    map.set(
+      config.productId,
+      mapConfigRows(config, rowsByProduct.get(config.productId) ?? []),
+    );
+  }
   return map;
 }
 

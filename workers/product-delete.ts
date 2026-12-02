@@ -1,5 +1,5 @@
 import { hasProductTypeSchema, revalidateComboProducts } from "./combos";
-import { isManagedImageKey } from "../shared/images";
+import { getThumbnailStorageKey, isManagedImageKey } from "../shared/images";
 
 const jsonHeaders = {
   "content-type": "application/json; charset=utf-8",
@@ -130,7 +130,11 @@ async function loadR2Keys(productId: string, variantIds: string[], env: Env) {
       .all<{ r2Key: string }>();
     keys.push(...rows.results.map((row) => row.r2Key));
   }
-  return [...new Set(keys.filter(Boolean))];
+  const uniqueSourceKeys = [...new Set(keys.filter(Boolean))];
+  const thumbKeys = uniqueSourceKeys
+    .map((key) => getThumbnailStorageKey(key))
+    .filter((key): key is string => Boolean(key));
+  return [...new Set([...uniqueSourceKeys, ...thumbKeys])];
 }
 
 async function getDeleteImpact(id: string, env: Env): Promise<DeleteImpact | null> {

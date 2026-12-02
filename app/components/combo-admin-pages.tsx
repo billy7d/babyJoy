@@ -19,7 +19,8 @@ import {
   type ProductDescriptionAsset,
   type ProductDescriptionDocument,
 } from "../../shared/product-description";
-import { ProductDescriptionEditor } from "./product-description-editor";
+import { ProductDescriptionEditor } from "./lazy-product-description-editor";
+import { invalidateAdminProductsCache } from "./admin-pages";
 import { ProductImage } from "./product-image";
 import { AdminShell, Icon, StatusBadge, Tag } from "./ui";
 import {
@@ -630,6 +631,7 @@ export function ComboEditorPage() {
         setMessage(body.error?.message ?? "Chưa thể lưu Combo.");
         return;
       }
+      invalidateAdminProductsCache();
       const savedId = id ?? body.id;
       if (savedId && !id) {
         navigate(`/admin/combos/${savedId}/edit`, { replace: true });
@@ -684,7 +686,10 @@ export function ComboEditorPage() {
       const body = (await response.json().catch(() => ({}))) as {
         error?: { message?: string };
       };
-      if (response.ok) navigate("/admin/products");
+      if (response.ok) {
+        invalidateAdminProductsCache();
+        navigate("/admin/products");
+      }
       else setMessage(body.error?.message ?? "Chưa thể xóa vĩnh viễn Combo.");
     } catch {
       setMessage("Chưa thể xóa vĩnh viễn Combo. Vui lòng thử lại.");

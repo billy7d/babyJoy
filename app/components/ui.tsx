@@ -232,9 +232,11 @@ export function Tag({
 export function ProductCard({
   product,
   compact = false,
+  priority = false,
 }: {
   product: Product;
   compact?: boolean;
+  priority?: boolean;
 }) {
   const isCombo = product.productType === "COMBO";
   const matchedVariant = getMatchedVariant(product);
@@ -284,7 +286,10 @@ export function ProductCard({
           className="storefront-product-media"
           product={product}
           image={cardVariant ? getVariantPrimaryImage(cardVariant) : undefined}
-          loading="lazy"
+          variant="card"
+          loading={priority ? "eager" : "lazy"}
+          decoding="async"
+          fetchPriority={priority ? "high" : undefined}
         />
         <span className="product-tags">
           {isCombo && <Tag tone="primary">COMBO</Tag>}

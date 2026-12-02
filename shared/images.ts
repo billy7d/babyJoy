@@ -4,6 +4,10 @@ export const MAX_SOURCE_IMAGE_BYTES = 30 * 1024 * 1024;
 export const TARGET_IMAGE_BYTES = 900 * 1024;
 export const MAX_STORED_IMAGE_BYTES = Math.floor(1.5 * 1024 * 1024);
 export const MAX_IMAGE_LONG_EDGE = 1600;
+export const THUMBNAIL_MAX_EDGE = 480;
+export const THUMBNAIL_QUALITY = 0.85;
+export const MAX_THUMBNAIL_BYTES = 250 * 1024;
+export const THUMBNAIL_BASE_PATH = "/img/thumb";
 export const LOCAL_IMAGE_BASE_PATH = "/media";
 export const ALLOWED_IMAGE_TYPES = [
   "image/jpeg",
@@ -133,23 +137,50 @@ export function isImmutableCategoryImageKey(value: unknown): value is string {
   );
 }
 
+export function getThumbnailStorageKey(sourceKey: unknown): string | null {
+  const normalized = normalizeR2Key(sourceKey);
+  if (
+    !normalized ||
+    (!isImmutableProductImageKey(normalized) &&
+      !isImmutableCategoryImageKey(normalized))
+  ) {
+    return null;
+  }
+  const base = normalized.replace(/\.[^/.]+$/, "");
+  return `thumbs/${base}.webp`;
+}
+
 export function isManagedImageKey(value: unknown): value is string {
   const normalized = normalizeR2Key(value);
   return (
     isImmutableProductImageKey(value) ||
     isImmutableProductDescriptionImageKey(value) ||
     isImmutableCategoryImageKey(value) ||
-    // Giữ khả năng dọn object product legacy đã tồn tại trước khi key có UUID.
+    // Giữ khả năng dọn object product legacy và companion thumbnail.
     Boolean(
       normalized &&
         (normalized.startsWith("products/") ||
-          normalized.startsWith("product-descriptions/")),
+          normalized.startsWith("product-descriptions/") ||
+          normalized.startsWith("thumbs/products/") ||
+          normalized.startsWith("thumbs/categories/")),
     )
   );
 }
 
 function encodeImagePath(key: string) {
   return key.split("/").map(encodeURIComponent).join("/");
+}
+
+export function getProductThumbnailUrl(imageKey: unknown): string {
+  const normalized = normalizeR2Key(imageKey);
+  if (!normalized) return PRODUCT_IMAGE_PLACEHOLDER;
+  if (!getThumbnailStorageKey(normalized)) {
+    if (isLegacyCategoryImageKey(normalized)) {
+      return `/${encodeImagePath(normalized)}`;
+    }
+    return PRODUCT_IMAGE_PLACEHOLDER;
+  }
+  return `${THUMBNAIL_BASE_PATH}/${encodeImagePath(normalized)}`;
 }
 
 export function getCategoryImageUrl(

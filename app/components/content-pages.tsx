@@ -11,7 +11,7 @@ import {
   type ProductDescriptionDocument,
 } from "../../shared/product-description";
 import { useStoreSettings } from "../lib/store-settings";
-import { ProductDescriptionEditor } from "./product-description-editor";
+import { ProductDescriptionEditor } from "./lazy-product-description-editor";
 import { ProductRichDescription } from "./product-rich-description";
 import { AdminShell, Icon, StatusBadge, PublicShell } from "./ui";
 

@@ -1,3 +1,5 @@
+import { memoizePositiveSchema } from "./schema-cache";
+
 const ACCESS_CREDENTIAL_PREFIX = "storefront-access:v1";
 const SHORT_ACCESS_CODE_PREFIX = "storefront-access-short:v1";
 const ADMIN_ANALYTICS_PREFIX = "storefront-admin-analytics:v1";
@@ -392,6 +394,7 @@ export function isStorefrontProtectedApiPath(path: string, method = "GET") {
     );
   }
   return (
+    path === "/api/catalog-bootstrap" ||
     path === "/api/categories" ||
     path === "/api/tags" ||
     path === "/api/brands" ||
@@ -425,6 +428,7 @@ function isStaticPath(path: string) {
     path.startsWith("/images/") ||
     path.startsWith("/fonts/") ||
     path.startsWith("/media/") ||
+    path.startsWith("/img/thumb/") ||
     path === "/favicon.ico" ||
     path === "/favicon-32x32.png" ||
     path === "/apple-touch-icon.png" ||
@@ -671,10 +675,16 @@ async function loadAccessLink(
 
 async function hasAccessLinkCodesSchema(env: Env) {
   try {
-    const row = await env.DB.prepare(
-      "SELECT name FROM pragma_table_info('access_link_codes') WHERE name = 'code_hash'",
-    ).first<{ name: string }>();
-    return Boolean(row?.name);
+    return await memoizePositiveSchema(
+      "access_link_codes",
+      env,
+      async (targetEnv) => {
+        const row = await targetEnv.DB.prepare(
+          "SELECT name FROM pragma_table_info('access_link_codes') WHERE name = 'code_hash'",
+        ).first<{ name: string }>();
+        return Boolean(row?.name);
+      },
+    );
   } catch {
     // Worker mới vẫn đọc được DB cũ trong giai đoạn migration được triển khai nối tiếp.
     return false;
@@ -1424,17 +1434,42 @@ export async function authorizeStorefrontSession(
   const rawToken = readCookie(request, getAccessSessionCookieName(request));
   if (!rawToken) return { valid: false, reason: "MISSING_COOKIE" };
   const tokenHash = await hashSessionToken(rawToken);
-  const session = await loadSessionByHash(env, tokenHash);
-  if (!session) return { valid: false, reason: "INVALID_SESSION" };
+  const row = await env.DB.prepare(
+    "SELECT s.id, s.token_hash AS tokenHash, s.access_link_id AS accessLinkId, " +
+      "s.link_version AS linkVersion, s.visitor_hash AS visitorHash, " +
+      "s.is_admin AS isAdmin, s.created_at AS createdAt, s.expires_at AS expiresAt, " +
+      "s.last_seen_at AS lastSeenAt, s.revoked_at AS revokedAt, " +
+      "s.revoke_reason AS revokeReason, " +
+      "l.id AS joinedLinkId, l.status AS joinedLinkStatus, " +
+      "l.version AS joinedLinkVersion, l.deleted_at AS joinedLinkDeletedAt " +
+      "FROM access_sessions s LEFT JOIN access_links l ON l.id = s.access_link_id " +
+      "WHERE s.token_hash = ?",
+  )
+    .bind(tokenHash)
+    .first<
+      AccessSessionRow & {
+        joinedLinkId: string | null;
+        joinedLinkStatus: AccessLinkStatus | null;
+        joinedLinkVersion: number | null;
+        joinedLinkDeletedAt: string | null;
+      }
+    >();
+  if (!row) return { valid: false, reason: "INVALID_SESSION" };
+  const {
+    joinedLinkId,
+    joinedLinkStatus,
+    joinedLinkVersion,
+    joinedLinkDeletedAt,
+    ...session
+  } = row;
   if (session.revokedAt) return { valid: false, reason: "REVOKED", session };
   if (parseIsoTime(session.expiresAt) <= now.getTime())
     return { valid: false, reason: "EXPIRED", session };
-  const link = await loadAccessLink(env, session.accessLinkId, true);
-  if (!link || link.deletedAt)
+  if (!joinedLinkId || joinedLinkDeletedAt)
     return { valid: false, reason: "LINK_REVOKED", session };
-  if (link.status !== "ACTIVE")
+  if (joinedLinkStatus !== "ACTIVE")
     return { valid: false, reason: "LINK_REVOKED", session };
-  if (session.linkVersion !== link.version)
+  if (session.linkVersion !== joinedLinkVersion)
     return { valid: false, reason: "VERSION_MISMATCH", session };
   return { valid: true, session };
 }

@@ -21,6 +21,7 @@ import "./product-description-heading.css";
 import "./product-detail.css";
 import "./combo.css";
 import { StoreSettingsProvider } from "./lib/store-settings";
+import { ssrCatalogContext } from "./lib/ssr-context";
 
 export const links: Route.LinksFunction = () => [
   {
@@ -59,9 +60,21 @@ export function Layout({ children }: { children: React.ReactNode }) {
   );
 }
 
-export default function App() {
+export async function loader({ context }: Route.LoaderArgs) {
+  const ssrCatalog = context.get(ssrCatalogContext);
+  const storeSettings = ssrCatalog
+    ? await ssrCatalog.loadStoreSettings()
+    : null;
+  return { storeSettings };
+}
+
+export function shouldRevalidate() {
+  return false;
+}
+
+export default function App({ loaderData }: Route.ComponentProps) {
   return (
-    <StoreSettingsProvider>
+    <StoreSettingsProvider initialSettings={loaderData?.storeSettings}>
       <Outlet />
     </StoreSettingsProvider>
   );

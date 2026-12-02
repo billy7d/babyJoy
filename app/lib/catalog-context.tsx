@@ -267,6 +267,21 @@ export type CatalogLoadResult = {
   filterGroups: CatalogTagGroup[];
   tagGroupsSupported: boolean;
 };
+export type CatalogBootstrapPayload = {
+  categories?: ApiCategory[];
+  brands?: ApiBrand[];
+  tags?: ApiTag[];
+  tagGroupsSupported?: boolean;
+  filterGroups?: CatalogTagGroup[];
+  storeSettings?: {
+    displayName?: string;
+    contactEmail?: string;
+    contactPhone?: string;
+  } | null;
+};
+export type CatalogBootstrapResult = Omit<CatalogLoadResult, "products"> & {
+  products?: Product[];
+};
 export type ProductPageResult = {
   products: Product[];
   pagination: PaginationMeta;
@@ -611,36 +626,190 @@ export async function loadCatalogData(
   };
 }
 
-export function CatalogProvider({ children }: { children: React.ReactNode }) {
-  const [catalogProducts, setCatalogProducts] =
-    useState<Product[]>(fallbackProducts);
-  const [catalogCategories, setCatalogCategories] =
-    useState<Category[]>(fallbackCategories);
-  const [catalogBrands, setCatalogBrands] = useState<Brand[]>([]);
-  const [catalogTags, setCatalogTags] = useState<string[]>(fallbackTagNames);
-  const [catalogTagOptions, setCatalogTagOptions] =
-    useState<CatalogTag[]>(fallbackTagOptions);
-  const [catalogFilterGroups, setCatalogFilterGroups] = useState<CatalogTagGroup[]>([]);
-  const [catalogTagGroupsSupported, setCatalogTagGroupsSupported] = useState(false);
-  const [loading, setLoading] = useState(true);
+export function mapCatalogBootstrapPayload(
+  payload: CatalogBootstrapPayload,
+): CatalogBootstrapResult {
+  const categories = Array.isArray(payload.categories)
+    ? payload.categories.map(mapApiCategory)
+    : [];
+  const brands = Array.isArray(payload.brands)
+    ? payload.brands.map((brand) => ({
+        ...brand,
+        isActive: brand.isActive === undefined ? true : Boolean(brand.isActive),
+      }))
+    : [];
+  const tagOptions = Array.isArray(payload.tags)
+    ? payload.tags
+        .map((tag) => ({ name: tag.name, slug: tag.slug }))
+        .filter((tag) => Boolean(tag.name && tag.slug))
+    : [];
+  const filterGroups = Array.isArray(payload.filterGroups)
+    ? payload.filterGroups
+    : [];
+  return {
+    categories,
+    brands,
+    tags: [...new Set(tagOptions.map((tag) => tag.name))],
+    tagOptions,
+    filterGroups,
+    tagGroupsSupported: payload.tagGroupsSupported === true,
+  };
+}
+
+export async function loadCatalogBootstrap(
+  fetcher: CatalogFetcher = fetch,
+  onAccessRequired?: AccessRedirect,
+): Promise<CatalogBootstrapResult> {
+  const bootstrapResponse = await fetcher("/api/catalog-bootstrap", {
+    headers: { accept: "application/json" },
+  });
+  redirectForCatalogAccess(bootstrapResponse, onAccessRequired);
+  if (bootstrapResponse.status !== 404) {
+    if (!bootstrapResponse.ok) throw new Error("CATALOG_LOAD_FAILED");
+    const body = (await bootstrapResponse.json()) as {
+      data?: CatalogBootstrapPayload;
+    };
+    const payload = body?.data;
+    if (
+      !payload ||
+      !Array.isArray(payload.categories) ||
+      !Array.isArray(payload.brands) ||
+      !Array.isArray(payload.tags)
+    )
+      throw new Error("CATALOG_INVALID_RESPONSE");
+    return mapCatalogBootstrapPayload(payload);
+  }
+
+  const [categoriesResponse, brandsResponse, tagsResponse] = await Promise.all([
+    fetcher("/api/categories", { headers: { accept: "application/json" } }),
+    fetcher("/api/brands", { headers: { accept: "application/json" } }),
+    fetcher("/api/tags", { headers: { accept: "application/json" } }),
+  ]);
+  if (
+    [categoriesResponse, brandsResponse, tagsResponse].some(
+      (response) => response.status === 401 || response.status === 503,
+    )
+  ) {
+    redirectForCatalogAccess(
+      categoriesResponse.status === 401 || categoriesResponse.status === 503
+        ? categoriesResponse
+        : brandsResponse.status === 401 || brandsResponse.status === 503
+          ? brandsResponse
+          : tagsResponse,
+      onAccessRequired,
+    );
+  }
+  if (!categoriesResponse.ok || !brandsResponse.ok || !tagsResponse.ok)
+    throw new Error("CATALOG_LOAD_FAILED");
+  const categoriesBody = (await categoriesResponse.json()) as {
+    data?: ApiCategory[];
+  };
+  const brandsBody = (await brandsResponse.json()) as { data?: ApiBrand[] };
+  const tagsBody = (await tagsResponse.json()) as {
+    data?: ApiTag[];
+    tagGroupsSupported?: boolean;
+  };
+  if (
+    !Array.isArray(categoriesBody.data) ||
+    !Array.isArray(brandsBody.data) ||
+    !Array.isArray(tagsBody.data)
+  )
+    throw new Error("CATALOG_INVALID_RESPONSE");
+  let filterGroups: CatalogTagGroup[] = [];
+  let tagGroupsSupported = tagsBody.tagGroupsSupported === true;
+  if (tagsBody.tagGroupsSupported === true) {
+    const filterGroupsResponse = await fetcher("/api/tag-groups", {
+      headers: { accept: "application/json" },
+    });
+    redirectForCatalogAccess(filterGroupsResponse, onAccessRequired);
+    if (filterGroupsResponse.ok) {
+      const filterGroupsBody = (await filterGroupsResponse.json()) as {
+        supported?: boolean;
+        groups?: CatalogTagGroup[];
+      };
+      if (typeof filterGroupsBody.supported === "boolean")
+        tagGroupsSupported = filterGroupsBody.supported;
+      if (Array.isArray(filterGroupsBody.groups))
+        filterGroups = filterGroupsBody.groups;
+    }
+  }
+  return mapCatalogBootstrapPayload({
+    categories: categoriesBody.data,
+    brands: brandsBody.data,
+    tags: tagsBody.data,
+    tagGroupsSupported,
+    filterGroups,
+  });
+}
+
+export function CatalogProvider({
+  children,
+  initialBootstrap,
+  initialProducts,
+}: {
+  children: React.ReactNode;
+  initialBootstrap?: CatalogBootstrapPayload | null;
+  initialProducts?: ApiProduct[] | null;
+}) {
+  const initialMapped = useMemo(
+    () =>
+      initialBootstrap ? mapCatalogBootstrapPayload(initialBootstrap) : null,
+    [initialBootstrap],
+  );
+  const [catalogProducts, setCatalogProducts] = useState<Product[]>(() =>
+    Array.isArray(initialProducts) ? initialProducts.map(mapApiProduct) : [],
+  );
+  const [catalogCategories, setCatalogCategories] = useState<Category[]>(
+    () => initialMapped?.categories ?? [],
+  );
+  const [catalogBrands, setCatalogBrands] = useState<Brand[]>(
+    () => initialMapped?.brands ?? [],
+  );
+  const [catalogTags, setCatalogTags] = useState<string[]>(
+    () => initialMapped?.tags ?? [],
+  );
+  const [catalogTagOptions, setCatalogTagOptions] = useState<CatalogTag[]>(
+    () => initialMapped?.tagOptions ?? [],
+  );
+  const [catalogFilterGroups, setCatalogFilterGroups] = useState<CatalogTagGroup[]>(
+    () => initialMapped?.filterGroups ?? [],
+  );
+  const [catalogTagGroupsSupported, setCatalogTagGroupsSupported] = useState(
+    () => initialMapped?.tagGroupsSupported ?? false,
+  );
+  const [loading, setLoading] = useState(!initialMapped);
+
+  const applyCatalogSnapshot = useCallback((catalog: CatalogBootstrapResult) => {
+    if (catalog.products) setCatalogProducts(catalog.products);
+    setCatalogCategories(catalog.categories);
+    setCatalogBrands(catalog.brands);
+    setCatalogTags(catalog.tags);
+    setCatalogTagOptions(catalog.tagOptions);
+    setCatalogFilterGroups(catalog.filterGroups);
+    setCatalogTagGroupsSupported(catalog.tagGroupsSupported);
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const catalog = await loadCatalogData();
-      setCatalogProducts(catalog.products);
-      setCatalogCategories(catalog.categories);
-      setCatalogBrands(catalog.brands);
-      setCatalogTags(catalog.tags);
-      setCatalogTagOptions(catalog.tagOptions);
-      setCatalogFilterGroups(catalog.filterGroups);
-      setCatalogTagGroupsSupported(catalog.tagGroupsSupported);
+      const catalog = await loadCatalogBootstrap();
+      applyCatalogSnapshot(catalog);
     } catch {
-      // Giữ catalog tĩnh làm fallback tạm thời cho tới khi D1/product_images được backfill đầy đủ.
+      // Chỉ khôi phục fallback tĩnh khi mất kết nối / chưa có dữ liệu máy chủ.
+      setCatalogCategories((current) =>
+        current.length ? current : fallbackCategories,
+      );
+      setCatalogTags((current) => (current.length ? current : fallbackTagNames));
+      setCatalogTagOptions((current) =>
+        current.length ? current : fallbackTagOptions,
+      );
+      setCatalogProducts((current) =>
+        current.length ? current : fallbackProducts,
+      );
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [applyCatalogSnapshot]);
 
   const mergeProducts = useCallback((nextProducts: Product[]) => {
     if (!nextProducts.length) return;
@@ -652,8 +821,9 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (initialMapped) return;
     void refresh();
-  }, []);
+  }, [initialMapped, refresh]);
   const value = useMemo(
     () => ({
       products: catalogProducts,

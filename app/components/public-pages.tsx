@@ -59,6 +59,7 @@ type MobileFilterSelection = {
 // Đây là tập giá trị legacy đã có trong contract age cũ, chỉ dùng khi tag group chưa được hỗ trợ.
 const legacyAgeFilterOptions = ["6", "7", "10", "12"];
 import {
+  buildProductListUrl,
   loadProductBySlug,
   loadProductPage,
   loadCuratedVariants,
@@ -66,9 +67,34 @@ import {
   normalizeLegacyTagOptions,
   normalizeProductListParams,
   selectStorefrontFilterGroups,
+  type CuratedVariantsResult,
   type ProductPageResult,
   useCatalog,
 } from "../lib/catalog-context";
+
+const PRODUCT_PAGE_CACHE_TTL_MS = 20_000;
+const productPageCache = new Map<
+  string,
+  { result: ProductPageResult; cachedAt: number }
+>();
+
+function readCachedProductPage(key: string): ProductPageResult | null {
+  const entry = productPageCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt >= PRODUCT_PAGE_CACHE_TTL_MS) {
+    productPageCache.delete(key);
+    return null;
+  }
+  return entry.result;
+}
+
+function writeCachedProductPage(key: string, result: ProductPageResult) {
+  if (productPageCache.size >= 50) {
+    const oldestKey = productPageCache.keys().next().value;
+    if (oldestKey) productPageCache.delete(oldestKey);
+  }
+  productPageCache.set(key, { result, cachedAt: Date.now() });
+}
 import { cartStorageKey, parseStoredCart, useCart, type CartLine } from "../lib/cart";
 import {
   useCartPromotionEvaluation,
@@ -149,15 +175,34 @@ function CategoryImage({
   );
 }
 
-export function HomePage() {
-  const { products, categories } = useCatalog();
+export function HomePage({
+  initialCurated = null,
+}: {
+  initialCurated?: CuratedVariantsResult | null;
+}) {
+  const { products, categories, mergeProducts } = useCatalog();
   const { displayName } = useStoreSettings();
-  const [curated, setCurated] = useState<Awaited<ReturnType<typeof loadCuratedVariants>> | null>(null);
+  const [curated, setCurated] = useState<CuratedVariantsResult | null>(
+    () => initialCurated,
+  );
+  const skipInitialCuratedRef = useRef(Boolean(initialCurated));
   useEffect(() => {
+    if (skipInitialCuratedRef.current) {
+      skipInitialCuratedRef.current = false;
+      return;
+    }
     let cancelled = false;
     void loadCuratedVariants()
       .then((result) => {
-        if (!cancelled) setCurated(result);
+        if (cancelled) return;
+        setCurated(result);
+        if (!result.supported && products.length === 0) {
+          void loadProductPage(new URLSearchParams("limit=24"))
+            .then((pageResult) => {
+              if (!cancelled) mergeProducts(pageResult.products);
+            })
+            .catch(() => undefined);
+        }
       })
       .catch(() => {
         if (!cancelled) setCurated(null);
@@ -181,8 +226,15 @@ export function HomePage() {
     <PublicShell>
       <section className="hero">
         <picture>
+          <source media="(max-width: 639px)" srcSet="/images/hero-mobile.webp" type="image/webp" />
+          <source srcSet="/images/hero-desktop.webp" type="image/webp" />
           <source media="(max-width: 639px)" srcSet="/images/hero-mobile.jpg" />
-          <img src="/images/hero-desktop.jpg" alt="Các sản phẩm ăn dặm cho bé" />
+          <img
+            src="/images/hero-desktop.jpg"
+            alt="Các sản phẩm ăn dặm cho bé"
+            fetchPriority="high"
+            decoding="async"
+          />
         </picture>
         <div className="hero-content">
           <div className="hero-ctas">
@@ -281,7 +333,12 @@ export function HomePage() {
             </div>
           ) : (
             featured.map((product) => (
-              <ProductCard key={`${product.id}-${product.matchedVariantId ?? "default"}`} product={product} compact />
+              <ProductCard
+                key={`${product.id}-${product.matchedVariantId ?? "default"}`}
+                product={product}
+                compact
+                priority={featured.indexOf(product) < 4}
+              />
             ))
           )}
         </div>
@@ -389,9 +446,13 @@ export function applyFilters(
 export function ProductListPage({
   searchMode = false,
   categorySlug,
+  initialListing = null,
+  initialQueryKey,
 }: {
   searchMode?: boolean;
   categorySlug?: string;
+  initialListing?: ProductPageResult | null;
+  initialQueryKey?: string;
 }) {
   const {
     categories,
@@ -406,8 +467,23 @@ export function ProductListPage({
   const navigate = useNavigate();
   const [mobileFilters, setMobileFilters] = useState(false);
   const mobileFilterTriggerRef = useRef<HTMLButtonElement>(null);
-  const [listing, setListing] = useState<ProductPageResult | null>(null);
+  const initialRequestUrl = useMemo(
+    () =>
+      initialListing && initialQueryKey !== undefined
+        ? buildProductListUrl(new URLSearchParams(initialQueryKey), categorySlug)
+        : null,
+    [categorySlug, initialListing, initialQueryKey],
+  );
+  if (initialListing && initialRequestUrl && !readCachedProductPage(initialRequestUrl)) {
+    writeCachedProductPage(initialRequestUrl, initialListing);
+  }
+  const [listing, setListing] = useState<ProductPageResult | null>(
+    () => initialListing,
+  );
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const skipInitialListingUrlRef = useRef<string | null>(initialRequestUrl);
+  const requestSeqRef = useRef(0);
   const { ageGroup, characteristicGroup } = useMemo(
     () => selectStorefrontFilterGroups(filterGroups),
     [filterGroups],
@@ -461,23 +537,50 @@ export function ProductListPage({
     [allowedTagIds, catalogLoading, categorySlug, tagGroupsSupported],
   );
   const queryKey = params.toString();
+  const hasDeferredFilterParams =
+    params.has("age") || params.has("tag") || params.has("tagIds");
   const normalizedParams = useMemo(
     () => normalizeProductListParams(new URLSearchParams(queryKey), filterParamsOptions),
     [filterParamsOptions, queryKey],
   );
   const normalizedQueryKey = normalizedParams.toString();
   useEffect(() => {
-    if (catalogLoading) return;
-    if (normalizedQueryKey !== queryKey) {
+    if (catalogLoading && hasDeferredFilterParams) return;
+    if (!catalogLoading && normalizedQueryKey !== queryKey) {
       setParams(normalizedParams, { replace: true });
       return;
     }
+    const requestUrl = buildProductListUrl(
+      new URLSearchParams(normalizedQueryKey),
+      categorySlug,
+    );
+    if (
+      skipInitialListingUrlRef.current &&
+      skipInitialListingUrlRef.current === requestUrl &&
+      initialListing
+    ) {
+      skipInitialListingUrlRef.current = null;
+      mergeProducts(initialListing.products);
+      setListing(initialListing);
+      return;
+    }
+    skipInitialListingUrlRef.current = null;
+    const cached = readCachedProductPage(requestUrl);
+    if (cached) {
+      mergeProducts(cached.products);
+      setListing(cached);
+      setLoadError("");
+      setIsRefreshing(false);
+      return;
+    }
     let cancelled = false;
-    setListing(null);
+    const requestSeq = ++requestSeqRef.current;
+    setIsRefreshing(true);
     setLoadError("");
     void loadProductPage(new URLSearchParams(normalizedQueryKey), categorySlug)
       .then((result) => {
-        if (cancelled) return;
+        if (cancelled || requestSeqRef.current !== requestSeq) return;
+        writeCachedProductPage(requestUrl, result);
         mergeProducts(result.products);
         setListing(result);
         const requestedPage = Number(
@@ -494,7 +597,14 @@ export function ProductListPage({
         }
       })
       .catch(() => {
-        if (!cancelled) setLoadError("Không tải được danh sách sản phẩm từ D1.");
+        if (!cancelled && requestSeqRef.current === requestSeq) {
+          setLoadError("Không tải được danh sách sản phẩm từ D1.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled && requestSeqRef.current === requestSeq) {
+          setIsRefreshing(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -502,6 +612,8 @@ export function ProductListPage({
   }, [
     catalogLoading,
     categorySlug,
+    hasDeferredFilterParams,
+    initialListing,
     mergeProducts,
     normalizedParams,
     normalizedQueryKey,
@@ -876,11 +988,14 @@ export function ProductListPage({
         </div>
         <div className="listing-content">
           <aside className="filter-sidebar">{filters}</aside>
-          <div className="listing-products">
+          <div className="listing-products" aria-busy={isRefreshing}>
             {listing?.products.length ? (
-              <div className="product-grid listing-grid">
-                {listing.products.map((product) => (
-                  <ProductCard key={product.id} product={product} />
+              <div
+                className="product-grid listing-grid"
+                style={isRefreshing ? { opacity: 0.68, transition: "opacity 120ms ease" } : undefined}
+              >
+                {listing.products.map((product, index) => (
+                  <ProductCard key={product.id} product={product} priority={index < 4} />
                 ))}
               </div>
             ) : listing && !loadError ? (
@@ -1538,25 +1653,67 @@ function ComboProductDetailPage({
   );
 }
 
-export function ProductDetailPage() {
+export function ProductDetailPage({
+  initialProduct = null,
+  initialNotFound = false,
+  initialSlug,
+}: {
+  initialProduct?: Product | null;
+  initialNotFound?: boolean;
+  initialSlug?: string;
+} = {}) {
   const { displayName } = useStoreSettings();
   const { mergeProducts } = useCatalog();
   const location = useLocation();
   const slug = decodeURIComponent(
     location.pathname.split("/").filter(Boolean).at(-1) ?? "",
   );
-  const [product, setProduct] = useState<Product | null>(null);
-  const [detailError, setDetailError] = useState<"not-found" | "load" | "">("");
-  const [loading, setLoading] = useState(true);
-  const [variantId, setVariantId] = useState("");
+  const hasInitialDataForSlug =
+    initialSlug === slug && (Boolean(initialProduct) || initialNotFound);
+  const initialSelectedVariant = useMemo(() => {
+    if (!hasInitialDataForSlug || !initialProduct) return undefined;
+    const requestedVariantId = new URLSearchParams(location.search).get("variant");
+    return (
+      (requestedVariantId
+        ? initialProduct.variants.find((item) => item.id === requestedVariantId)
+        : undefined) ?? getDefaultVariant(initialProduct)
+    );
+  }, [hasInitialDataForSlug, initialProduct, location.search]);
+  const [product, setProduct] = useState<Product | null>(() =>
+    hasInitialDataForSlug ? initialProduct : null,
+  );
+  const [detailError, setDetailError] = useState<"not-found" | "load" | "">(() =>
+    hasInitialDataForSlug && initialNotFound ? "not-found" : "",
+  );
+  const [loading, setLoading] = useState(() => !hasInitialDataForSlug);
+  const [variantId, setVariantId] = useState(
+    () => initialSelectedVariant?.id ?? "",
+  );
   const [quantity, setQuantity] = useState(1);
   const [toast, setToast] = useState(false);
-  const [selectedImage, setSelectedImage] = useState(0);
+  const [selectedImage, setSelectedImage] = useState(() => {
+    if (!hasInitialDataForSlug || !initialProduct) return 0;
+    const primary = initialSelectedVariant
+      ? getVariantPrimaryImage(initialSelectedVariant)
+      : undefined;
+    if (!primary) return 0;
+    const gallery = buildVariantGallery(initialProduct);
+    return Math.max(0, gallery.findIndex((image) => image.r2Key === primary.r2Key));
+  });
   const swipeStartX = useRef<number | null>(null);
-  const selectedVariantIdRef = useRef("");
+  const selectedVariantIdRef = useRef(initialSelectedVariant?.id ?? "");
+  const skipInitialDetailSlugRef = useRef(
+    hasInitialDataForSlug ? slug : null,
+  );
   const { addItem, totalQuantity } = useCart();
   const navigate = useNavigate();
   useEffect(() => {
+    if (skipInitialDetailSlugRef.current === slug) {
+      skipInitialDetailSlugRef.current = null;
+      if (initialProduct) mergeProducts([initialProduct]);
+      return;
+    }
+    skipInitialDetailSlugRef.current = null;
     let cancelled = false;
     setLoading(true);
     setProduct(null);
@@ -1579,7 +1736,7 @@ export function ProductDetailPage() {
     return () => {
       cancelled = true;
     };
-  }, [mergeProducts, slug]);
+  }, [initialProduct, mergeProducts, slug]);
   useEffect(() => {
     const defaultVariant = product ? getDefaultVariant(product) : undefined;
     const requestedVariantId = new URLSearchParams(location.search).get("variant");
