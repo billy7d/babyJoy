@@ -684,6 +684,17 @@ async function confirmBatch(
            )`,
       ).bind(now, id, id, now),
       env.DB.prepare(
+        `UPDATE product_variants
+         SET availability = 'OUT_OF_STOCK', updated_at = ?
+         WHERE id IN (
+           SELECT variant_id FROM inventory_reservations
+           WHERE cart_request_id = ? AND status = 'CONSUMED'
+         )
+           AND track_inventory = 1
+           AND availability = 'AVAILABLE'
+           AND stock_on_hand <= 0`,
+      ).bind(now, id),
+      env.DB.prepare(
         `UPDATE promotion_reservations
          SET status = 'CONSUMED', consumed_at = ?
          WHERE cart_request_id = ? AND status = 'ACTIVE'

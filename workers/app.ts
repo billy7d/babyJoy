@@ -2821,6 +2821,15 @@ async function readAdminProductData(
   };
 }
 
+function resolveTrackedVariantAvailability(
+  availability: string,
+  trackInventory: boolean,
+  stockOnHand: number,
+) {
+  if (!trackInventory || availability === "HIDDEN") return availability;
+  return stockOnHand > 0 ? "AVAILABLE" : "OUT_OF_STOCK";
+}
+
 async function getAdminProduct(
   id: string,
   env: Env,
@@ -3563,7 +3572,26 @@ async function saveAdminProduct(
       const current = existingVariants.results.find((item) => item.id === variant.id);
       const trackInventory =
         variant.trackInventory ?? Boolean(current?.trackInventory);
-      const stockOnHand = variant.stockOnHand ?? current?.stockOnHand ?? 0;
+      let stockOnHand = variant.stockOnHand ?? current?.stockOnHand ?? 0;
+      if (
+        inventorySchema &&
+        trackInventory &&
+        !stockLinkedVariantIds.has(variant.id) &&
+        variant.availability === "OUT_OF_STOCK" &&
+        current &&
+        current.stockOnHand > 0 &&
+        variant.stockOnHand === current.stockOnHand &&
+        current.reservedQuantity === 0
+      ) {
+        stockOnHand = 0;
+      }
+      const resolvedAvailability = inventorySchema
+        ? resolveTrackedVariantAvailability(
+            variant.availability,
+            trackInventory,
+            stockOnHand,
+          )
+        : variant.availability;
       if (
         inventorySchema &&
         current &&
@@ -3599,7 +3627,7 @@ async function saveAdminProduct(
                 variant.sku,
                 variant.priceVnd,
                 variant.compareAtPriceVnd ?? null,
-                variant.availability,
+                resolvedAvailability,
                 trackInventory ? 1 : 0,
                 stockOnHand,
                 variant.sortOrder,
@@ -3614,7 +3642,7 @@ async function saveAdminProduct(
                   variant.sku,
                   variant.priceVnd,
                   variant.compareAtPriceVnd ?? null,
-                  variant.availability,
+                  resolvedAvailability,
                   variant.sortOrder,
                   now,
                   variant.id,
@@ -3626,7 +3654,7 @@ async function saveAdminProduct(
                 variant.sku,
                 variant.priceVnd,
                 variant.compareAtPriceVnd ?? null,
-                variant.availability,
+                resolvedAvailability,
                 trackInventory ? 1 : 0,
                 stockOnHand,
                 variant.sortOrder,
@@ -3639,7 +3667,7 @@ async function saveAdminProduct(
                 variant.sku,
                 variant.priceVnd,
                 variant.compareAtPriceVnd ?? null,
-                variant.availability,
+                resolvedAvailability,
                 variant.sortOrder,
                 now,
                 variant.id,
@@ -3649,7 +3677,20 @@ async function saveAdminProduct(
       );
     } else {
       const trackInventory = variant.trackInventory ?? true;
-      const stockOnHand = variant.stockOnHand ?? 0;
+      const stockOnHand =
+        inventorySchema &&
+        trackInventory &&
+        variant.availability === "OUT_OF_STOCK"
+          ? 0
+          : variant.stockOnHand ?? 0;
+      const resolvedAvailability =
+        inventorySchema && variant.stockOnHand !== undefined
+          ? resolveTrackedVariantAvailability(
+              variant.availability,
+              trackInventory,
+              stockOnHand,
+            )
+          : variant.availability;
       statements.push(
         env.DB.prepare(
           variantMediaSchema && inventorySchema
@@ -3669,7 +3710,7 @@ async function saveAdminProduct(
                 variant.sku,
                 variant.priceVnd,
                 variant.compareAtPriceVnd ?? null,
-                variant.availability,
+                resolvedAvailability,
                 trackInventory ? 1 : 0,
                 stockOnHand,
                 variant.sortOrder,
@@ -3685,7 +3726,7 @@ async function saveAdminProduct(
                   variant.sku,
                   variant.priceVnd,
                   variant.compareAtPriceVnd ?? null,
-                  variant.availability,
+                  resolvedAvailability,
                   variant.sortOrder,
                   now,
                   now,
@@ -3698,7 +3739,7 @@ async function saveAdminProduct(
                 variant.sku,
                 variant.priceVnd,
                 variant.compareAtPriceVnd ?? null,
-                variant.availability,
+                resolvedAvailability,
                 trackInventory ? 1 : 0,
                 stockOnHand,
                 variant.sortOrder,
@@ -3712,7 +3753,7 @@ async function saveAdminProduct(
                 variant.sku,
                 variant.priceVnd,
                 variant.compareAtPriceVnd ?? null,
-                variant.availability,
+                resolvedAvailability,
                 variant.sortOrder,
                 now,
                 now,

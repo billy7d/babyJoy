@@ -38,6 +38,7 @@ type StockLink = {
   stock: number;
   reserved: number;
   price: number;
+  availability: string;
   renamedFrom?: string;
   newPrice?: number;
 };
@@ -359,17 +360,37 @@ class StockState {
         );
       // Tồn kho web luôn = tổng date còn hạn trên app (version guard bảo đảm số date đọc được là mới nhất).
       const after = this.sellable(link.unitKey);
-      if (after === link.stock) continue;
+      const nextAvailability =
+        link.availability === "HIDDEN"
+          ? "HIDDEN"
+          : after > 0
+            ? "AVAILABLE"
+            : "OUT_OF_STOCK";
+      if (after === link.stock && nextAvailability === link.availability) continue;
       if (after < link.reserved)
         throw new StockInputError(
           `Không đủ hàng: đang giữ ${link.reserved} cho khách đặt online. Xác nhận hoặc huỷ đơn đó trên web trước.`,
         );
       out.push(
         db
-          .prepare("UPDATE product_variants SET stock_on_hand = ?, track_inventory = 1, updated_at = ? WHERE id = ?")
-          .bind(after, nowIso, link.variantId),
-        movementStatement(env, link.variantId, link.stock, after, "Cập nhật từ app kho.", nowIso),
+          .prepare(
+            `UPDATE product_variants
+             SET stock_on_hand = ?,
+                 track_inventory = 1,
+                 availability = CASE
+                   WHEN availability = 'HIDDEN' THEN 'HIDDEN'
+                   WHEN ? > 0 THEN 'AVAILABLE'
+                   ELSE 'OUT_OF_STOCK'
+                 END,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .bind(after, after, nowIso, link.variantId),
       );
+      if (after !== link.stock)
+        out.push(
+          movementStatement(env, link.variantId, link.stock, after, "Cập nhật từ app kho.", nowIso),
+        );
     }
     return out;
   }
@@ -395,9 +416,16 @@ async function loadState(env: Env, now: Date) {
   }>();
   const links = await env.DB.prepare(
     `SELECT k.unit_key AS unitKey, k.variant_id AS variantId, v.stock_on_hand AS stock,
-       v.reserved_quantity AS reserved, v.price_vnd AS price
+       v.reserved_quantity AS reserved, v.price_vnd AS price, v.availability AS availability
      FROM stock_links k JOIN product_variants v ON v.id = k.variant_id`,
-  ).all<{ unitKey: string; variantId: string; stock: number; reserved: number; price: number }>();
+  ).all<{
+    unitKey: string;
+    variantId: string;
+    stock: number;
+    reserved: number;
+    price: number;
+    availability: string;
+  }>();
   return new StockState(
     Number(meta.version),
     rows.results.map((r) => ({
@@ -418,6 +446,7 @@ async function loadState(env: Env, now: Date) {
       stock: Number(l.stock),
       reserved: Number(l.reserved),
       price: Number(l.price),
+      availability: l.availability,
     })),
     vnToday(now),
   );
@@ -770,19 +799,38 @@ export async function syncLinkedStock(env: Env, now = new Date()) {
   const today = vnToday(now);
   const rows = await env.DB.prepare(
     `SELECT k.variant_id AS variantId, v.stock_on_hand AS stock, v.reserved_quantity AS reserved,
-       v.track_inventory AS track,
+       v.track_inventory AS track, v.availability AS availability,
        (SELECT COALESCE(SUM(l.qty), 0) FROM stock_lots l
         WHERE l.unit_key = k.unit_key AND (l.hsd = '' OR l.hsd >= ?)) AS sellable
      FROM stock_links k JOIN product_variants v ON v.id = k.variant_id`,
   )
     .bind(today)
-    .all<{ variantId: string; stock: number; reserved: number; track: number; sellable: number }>();
+    .all<{
+      variantId: string;
+      stock: number;
+      reserved: number;
+      track: number;
+      availability: string;
+      sellable: number;
+    }>();
   const nowIso = now.toISOString();
   const statements: D1PreparedStatement[] = [];
   for (const r of rows.results) {
     const stock = Number(r.stock);
     const sellable = Number(r.sellable);
-    if ((stock === sellable && Number(r.track) === 1) || sellable < Number(r.reserved)) continue;
+    const expectedAvailability =
+      r.availability === "HIDDEN"
+        ? "HIDDEN"
+        : sellable > 0
+          ? "AVAILABLE"
+          : "OUT_OF_STOCK";
+    if (
+      (stock === sellable &&
+        Number(r.track) === 1 &&
+        r.availability === expectedAvailability) ||
+      sellable < Number(r.reserved)
+    )
+      continue;
     if (stock !== sellable)
       statements.push(
         env.DB.prepare(
@@ -806,8 +854,17 @@ export async function syncLinkedStock(env: Env, now = new Date()) {
       );
     statements.push(
       env.DB.prepare(
-        "UPDATE product_variants SET stock_on_hand = ?, track_inventory = 1, updated_at = ? WHERE id = ? AND stock_on_hand = ?",
-      ).bind(sellable, nowIso, r.variantId, stock),
+        `UPDATE product_variants
+         SET stock_on_hand = ?,
+             track_inventory = 1,
+             availability = CASE
+               WHEN availability = 'HIDDEN' THEN 'HIDDEN'
+               WHEN ? > 0 THEN 'AVAILABLE'
+               ELSE 'OUT_OF_STOCK'
+             END,
+             updated_at = ?
+         WHERE id = ? AND stock_on_hand = ?`,
+      ).bind(sellable, sellable, nowIso, r.variantId, stock),
     );
   }
   if (statements.length) await env.DB.batch(statements);

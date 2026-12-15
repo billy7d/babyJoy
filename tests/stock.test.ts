@@ -397,8 +397,8 @@ function linkUnit(database: DatabaseSync, unitKey: string, variantId: string) {
 
 function variant(database: DatabaseSync, id = "v1") {
   return database
-    .prepare("SELECT stock_on_hand AS stock, reserved_quantity AS reserved, price_vnd AS price, track_inventory AS track FROM product_variants WHERE id = ?")
-    .get(id) as { stock: number; reserved: number; price: number; track: number };
+    .prepare("SELECT stock_on_hand AS stock, reserved_quantity AS reserved, price_vnd AS price, track_inventory AS track, availability FROM product_variants WHERE id = ?")
+    .get(id) as { stock: number; reserved: number; price: number; track: number; availability: string };
 }
 
 function dayOffset(days: number) {
@@ -566,5 +566,30 @@ describe("App kho ↔ phân loại web đã ghép", () => {
     expect(database.prepare("SELECT COUNT(*) AS n FROM stock_links").get()).toEqual({ n: 0 });
     expect(rows()).toHaveLength(1);
     expect((await post({ action: "add", ...P, lots: [{ hsd: dayOffset(40), qty: 1 }] })).ok).toBe(true);
+  });
+
+  it("tồn kho về 0 tự chuyển OUT_OF_STOCK, nhập lại tự chuyển AVAILABLE, và giữ nguyên HIDDEN", async () => {
+    const { env, database, post, rows } = setup();
+    seedVariant(database, { id: "v-sync", stock: 0, track: 1 });
+    linkUnit(database, `b:${P.barcode}`, "v-sync");
+    await post({ action: "add", ...P, lots: [{ hsd: dayOffset(30), qty: 2 }] });
+    expect(variant(database, "v-sync")).toMatchObject({ stock: 2, availability: "AVAILABLE" });
+
+    const lot = rows()[0]!;
+    await post({ action: "adjust", id: lot.id, delta: -2, expect: { barcode: lot.barcode, hsd: lot.hsd, qty: 2 } });
+    expect(variant(database, "v-sync")).toMatchObject({ stock: 0, availability: "OUT_OF_STOCK" });
+
+    await post({ action: "adjust", id: lot.id, delta: 3, expect: { barcode: lot.barcode, hsd: lot.hsd, qty: 0 } });
+    expect(variant(database, "v-sync")).toMatchObject({ stock: 3, availability: "AVAILABLE" });
+
+    database.prepare("UPDATE product_variants SET availability = 'HIDDEN' WHERE id = 'v-sync'").run();
+    await post({ action: "adjust", id: lot.id, delta: -3, expect: { barcode: lot.barcode, hsd: lot.hsd, qty: 3 } });
+    expect(variant(database, "v-sync")).toMatchObject({ stock: 0, availability: "HIDDEN" });
+
+    // Giả lập dòng lệch cũ: stock_on_hand = 0 nhưng availability vẫn AVAILABLE → cron tự sửa về OUT_OF_STOCK.
+    database.prepare("UPDATE product_variants SET availability = 'AVAILABLE', stock_on_hand = 0 WHERE id = 'v-sync'").run();
+    const res = await syncLinkedStock(env, new Date());
+    expect(res.updated).toBeGreaterThan(0);
+    expect(variant(database, "v-sync").availability).toBe("OUT_OF_STOCK");
   });
 });

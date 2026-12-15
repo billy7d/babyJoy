@@ -789,9 +789,32 @@ export function ProductEditorPage() {
     value: string | boolean,
   ) => {
     setVariants((current) =>
-      current.map((variant) =>
-        variant.clientId === clientId ? { ...variant, [field]: value } : variant,
-      ),
+      current.map((variant) => {
+        if (variant.clientId !== clientId) return variant;
+        const next = { ...variant, [field]: value };
+        if (field === "stockOnHand") {
+          const parsed = Number(value);
+          if (next.trackInventory && next.status !== "HIDDEN" && Number.isFinite(parsed) && parsed >= 0) {
+            if (parsed === 0) next.status = "OUT_OF_STOCK";
+            else if (parsed > 0 && next.status === "OUT_OF_STOCK") next.status = "SELLING";
+          }
+        } else if (field === "status") {
+          if (
+            value === "OUT_OF_STOCK" &&
+            next.trackInventory &&
+            !next.stockManagedByApp &&
+            (next.reservedQuantity ?? 0) === 0
+          ) {
+            next.stockOnHand = "0";
+          }
+        } else if (field === "trackInventory" && value === true) {
+          const parsed = Number(next.stockOnHand);
+          if (next.status === "SELLING" && (!Number.isFinite(parsed) || parsed <= 0)) {
+            next.status = "OUT_OF_STOCK";
+          }
+        }
+        return next;
+      }),
     );
     setVariantErrors((current) => {
       const row = current[clientId];
