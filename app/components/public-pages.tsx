@@ -3101,7 +3101,11 @@ type PublicCartShareDto = {
 
 type ActivationIssue = CartShareApiIssue;
 
-export function PublicCartSharePage() {
+export function PublicCartSharePage({
+  sellerAvatarUrl,
+}: {
+  sellerAvatarUrl?: string | null;
+} = {}) {
   const { displayName } = useStoreSettings();
   const { pathname } = useLocation();
   const token = pathname.split("/").filter(Boolean).at(-1) ?? "";
@@ -3132,7 +3136,11 @@ export function PublicCartSharePage() {
   return (
     <main className="public-share-page">
       <Link to="/" className="share-brand" aria-label={`${displayName} - Trang chủ`}>
-        <img src="/images/logo.png" alt="" />
+        <img
+          src={sellerAvatarUrl || "/images/logo.png"}
+          alt=""
+          className={sellerAvatarUrl ? "share-brand-avatar" : undefined}
+        />
         <span>{displayName}</span>
       </Link>
       {unavailable ? (

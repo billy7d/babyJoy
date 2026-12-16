@@ -9,6 +9,11 @@ export type SsrStoreSettings = {
   contactPhone: string;
 };
 
+export type SsrCartShareMeta = {
+  displayName: string;
+  sellerAvatarUrl: string | null;
+};
+
 export type SsrCuratedResult = {
   supported: boolean;
   bestSellers: ApiProduct[];
@@ -23,6 +28,7 @@ export type SsrProductListing = {
 export type SsrCatalogContext = {
   gateVerified: boolean;
   loadStoreSettings: () => Promise<SsrStoreSettings | null>;
+  loadCartShareMeta: () => Promise<SsrCartShareMeta>;
   loadHome: () => Promise<{
     bootstrap: CatalogBootstrapPayload;
     curated: SsrCuratedResult;

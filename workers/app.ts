@@ -5266,6 +5266,32 @@ function createSsrCatalogContext(
         return null;
       }
     },
+    async loadCartShareMeta() {
+      try {
+        const [settings, avatarRow] = await Promise.all([
+          loadStoreSettings(env),
+          env.DB.prepare(
+            "SELECT value FROM app_settings WHERE key = 'seller_avatar_key'",
+          ).first<{ value: string }>(),
+        ]);
+        const avatarKey = normalizeR2Key(avatarRow?.value);
+        const sellerAvatarUrl = avatarKey
+          ? new URL(
+              getProductImageUrl(
+                avatarKey,
+                getProductImageUrlStrategy(env.ENVIRONMENT),
+              ),
+              request.url,
+            ).toString()
+          : null;
+        return {
+          displayName: settings.displayName,
+          sellerAvatarUrl,
+        };
+      } catch {
+        return { displayName: "", sellerAvatarUrl: null };
+      }
+    },
     async loadHome() {
       const [bootstrap, curated] = await Promise.all([
         getBootstrap(),

@@ -8,5 +8,6 @@ export default [
   route("category/:slug", "routes/category.tsx"),
   route("product/:slug", "routes/product.tsx"),
   route("admin/products", "routes/admin-products.tsx"),
+  route("c/:token", "routes/cart-share.tsx"),
   route("*", "routes/site.tsx"),
 ] satisfies RouteConfig;
