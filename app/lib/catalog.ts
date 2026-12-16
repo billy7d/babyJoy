@@ -255,13 +255,68 @@ export function getDefaultVariant(product: Product) {
   );
 }
 
+export function hasPurchasableVariant(product: Product): boolean {
+  return product.variants.some(isVariantPurchasable);
+}
+
 export function getMatchedVariant(product: Product) {
   const matched = product.matchedVariantId
     ? product.variants.find((variant) => variant.id === product.matchedVariantId)
     : undefined;
+  if (matched && isVariantPurchasable(matched)) return matched;
+  if (hasPurchasableVariant(product)) return getDefaultVariant(product);
   return matched && getVariantStatus(matched) !== "HIDDEN"
     ? matched
     : getDefaultVariant(product);
+}
+
+/** Chọn variant hiển thị trên ProductCard; chỉ xem sản phẩm hết hàng khi mọi variant hiển thị đều hết. */
+export function resolveProductCardVariant(product: Product) {
+  const visibleVariants = product.variants.filter(
+    (item) => getVariantStatus(item) !== "HIDDEN",
+  );
+  const purchasable = visibleVariants.some(isVariantPurchasable);
+  const matchedVariant = product.matchedVariantId
+    ? visibleVariants.find((variant) => variant.id === product.matchedVariantId)
+    : undefined;
+  const displayVariant = getDisplayVariant(product);
+  const useMatchedVariant = Boolean(
+    matchedVariant && (isVariantPurchasable(matchedVariant) || !purchasable),
+  );
+  const cardVariant = useMatchedVariant
+    ? matchedVariant
+    : (displayVariant ?? matchedVariant);
+  return {
+    visibleVariants,
+    hasPurchasableVariant: purchasable,
+    cardVariant,
+    useMatchedVariant,
+  };
+}
+
+/** Loại card fallback trùng lặp khi variant curated hết hàng nhưng sản phẩm cha vẫn còn phân loại khác. */
+export function dedupeCuratedSectionProducts(items: Product[]): Product[] {
+  const productsWithPurchasableMatch = new Set<string>();
+  for (const product of items) {
+    const resolved = resolveProductCardVariant(product);
+    if (resolved.useMatchedVariant && resolved.hasPurchasableVariant) {
+      productsWithPurchasableMatch.add(product.id);
+    }
+  }
+  const seenFallbackProductIds = new Set<string>();
+  return items.filter((product) => {
+    const resolved = resolveProductCardVariant(product);
+    if (!resolved.useMatchedVariant && resolved.hasPurchasableVariant) {
+      if (
+        productsWithPurchasableMatch.has(product.id) ||
+        seenFallbackProductIds.has(product.id)
+      ) {
+        return false;
+      }
+      seenFallbackProductIds.add(product.id);
+    }
+    return true;
+  });
 }
 
 /** Giá đại diện luôn lấy mức thấp nhất đang hiển thị, không khóa vào phần tử đầu tiên. */

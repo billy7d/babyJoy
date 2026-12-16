@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import {
+  dedupeCuratedSectionProducts,
   findVariantInProducts,
   formatVnd,
   getDefaultVariant,
@@ -215,8 +216,12 @@ export function HomePage({
     };
   }, []);
   const curatedSupported = curated?.supported === true;
-  const bestSellers = curatedSupported ? curated?.bestSellers ?? [] : [];
-  const mustTry = curatedSupported ? curated?.mustTry ?? [] : [];
+  const bestSellers = curatedSupported
+    ? dedupeCuratedSectionProducts(curated?.bestSellers ?? [])
+    : [];
+  const mustTry = curatedSupported
+    ? dedupeCuratedSectionProducts(curated?.mustTry ?? [])
+    : [];
   const featured = (curatedSupported
     ? bestSellers
     : products.filter((product) => product.featured)

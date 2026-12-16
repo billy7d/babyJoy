@@ -554,4 +554,69 @@ describe("Variant Facet / Tag Group Engine", () => {
       database.prepare("SELECT COUNT(*) AS count FROM variant_tags WHERE variant_id = 'curated-hidden'").get(),
     ).toEqual({ count: 1 });
   });
+
+  it("ưu tiên matchedVariantId còn hàng trong /api/products và /api/curated-variants, đồng thời lọc bỏ HIDDEN", async () => {
+    const { env, database } = createEnv();
+    insertProduct(database, "ellas-kitchen-10m", "ellas-kitchen-10m", [
+      { id: "ellas-oos-first", name: "10M_Mâm xôi xoài", sku: "ELLAS-OOS", priceVnd: 140000, availability: "OUT_OF_STOCK", sortOrder: 1 },
+      { id: "ellas-zero-stock", name: "10M_Táo chuối", sku: "ELLAS-ZERO", priceVnd: 140000, availability: "AVAILABLE", sortOrder: 2 },
+      { id: "ellas-in-stock", name: "10M_Dâu tây", sku: "ELLAS-AVAIL", priceVnd: 145000, availability: "AVAILABLE", sortOrder: 3 },
+      { id: "ellas-hidden", name: "10M_Ẩn", sku: "ELLAS-HIDDEN", priceVnd: 130000, availability: "HIDDEN", sortOrder: 4 },
+    ]);
+    database
+      .prepare("UPDATE product_variants SET track_inventory = 1, stock_on_hand = 0, reserved_quantity = 0 WHERE id = 'ellas-zero-stock'")
+      .run();
+    database
+      .prepare("UPDATE product_variants SET track_inventory = 1, stock_on_hand = 5, reserved_quantity = 1 WHERE id = 'ellas-in-stock'")
+      .run();
+
+    assignTags(database, "ellas-oos-first", ["tag-best-seller", "tag-age-10"]);
+    assignTags(database, "ellas-zero-stock", ["tag-best-seller", "tag-age-10"]);
+    assignTags(database, "ellas-in-stock", ["tag-best-seller", "tag-age-10"]);
+    assignTags(database, "ellas-hidden", ["tag-best-seller", "tag-age-10"]);
+
+    const featuredPage = await api(env, "/api/products?featured=best-seller");
+    expect(featuredPage.status).toBe(200);
+    const featuredBody = await jsonBody<{
+      data: Array<{ id: string; matchedVariantId: string | null }>;
+    }>(featuredPage);
+    expect(featuredBody.data).toEqual([
+      expect.objectContaining({
+        id: "ellas-kitchen-10m",
+        matchedVariantId: "ellas-in-stock",
+      }),
+    ]);
+
+    const tagFilteredPage = await api(env, "/api/products?tagIds=tag-age-10");
+    expect(tagFilteredPage.status).toBe(200);
+    const tagFilteredBody = await jsonBody<{
+      data: Array<{ id: string; matchedVariantId: string | null }>;
+    }>(tagFilteredPage);
+    expect(tagFilteredBody.data).toEqual([
+      expect.objectContaining({
+        id: "ellas-kitchen-10m",
+        matchedVariantId: "ellas-in-stock",
+      }),
+    ]);
+
+    const curatedResponse = await api(env, "/api/curated-variants");
+    expect(curatedResponse.status).toBe(200);
+    const curatedBody = await jsonBody<{
+      bestSellers: Array<{
+        id: string;
+        matchedVariantId: string | null;
+        variants: Array<{ id: string; availability: string }>;
+      }>;
+    }>(curatedResponse);
+    expect(curatedBody.bestSellers[0]).toMatchObject({
+      id: "ellas-kitchen-10m",
+      matchedVariantId: "ellas-in-stock",
+    });
+    expect(curatedBody.bestSellers[0]?.variants.some((variant) => variant.id === "ellas-hidden")).toBe(false);
+    expect(curatedBody.bestSellers.map((item) => item.matchedVariantId)).toEqual([
+      "ellas-in-stock",
+      "ellas-oos-first",
+      "ellas-zero-stock",
+    ]);
+  });
 });

@@ -5,7 +5,13 @@ import worker from "../workers/app";
 import { cartDetails } from "../app/components/ui";
 import { cartShareFingerprint } from "../app/lib/cart-share";
 import { parseStoredCart } from "../app/lib/cart";
-import { getDefaultVariant, getDisplayVariant } from "../app/lib/catalog";
+import {
+  dedupeCuratedSectionProducts,
+  getDefaultVariant,
+  getDisplayVariant,
+  getMatchedVariant,
+  resolveProductCardVariant,
+} from "../app/lib/catalog";
 import {
   createDraftVariant,
   mapVariantValidationIssue,
@@ -438,6 +444,134 @@ describe("Public variant, cart và fingerprint", () => {
   it("chọn mặc định có thể mua và giá đại diện thấp nhất", () => {
     expect(getDefaultVariant(product)?.id).toBe("variant-available");
     expect(getDisplayVariant(product)?.id).toBe("variant-available");
+  });
+
+  it("chỉ báo hết hàng ở storefront card khi mọi phân loại hiển thị đều hết hàng", () => {
+    const partialOos = {
+      ...product,
+      matchedVariantId: "variant-oos",
+    };
+    expect(getMatchedVariant(partialOos)?.id).toBe("variant-available");
+    expect(resolveProductCardVariant(partialOos)).toMatchObject({
+      hasPurchasableVariant: true,
+      useMatchedVariant: false,
+      cardVariant: expect.objectContaining({ id: "variant-available" }),
+    });
+
+    const trackedZeroStockMatched = {
+      ...product,
+      matchedVariantId: "variant-tracked-zero",
+      variants: [
+        {
+          id: "variant-tracked-zero",
+          name: "Mâm xôi xoài",
+          sku: "ZERO-TRACKED",
+          priceVnd: 140000,
+          availability: "AVAILABLE" as const,
+          trackInventory: true,
+          availableQuantity: 0,
+        },
+        {
+          id: "variant-in-stock",
+          name: "Táo dâu",
+          sku: "IN-STOCK",
+          priceVnd: 150000,
+          availability: "AVAILABLE" as const,
+          trackInventory: true,
+          availableQuantity: 3,
+        },
+      ],
+    };
+    expect(resolveProductCardVariant(trackedZeroStockMatched)).toMatchObject({
+      hasPurchasableVariant: true,
+      useMatchedVariant: false,
+      cardVariant: expect.objectContaining({ id: "variant-in-stock" }),
+    });
+
+    const purchasableMatched = {
+      ...product,
+      matchedVariantId: "variant-available",
+    };
+    expect(resolveProductCardVariant(purchasableMatched)).toMatchObject({
+      hasPurchasableVariant: true,
+      useMatchedVariant: true,
+      cardVariant: expect.objectContaining({ id: "variant-available" }),
+    });
+
+    const allVisibleOosWithHiddenInStock = {
+      ...product,
+      matchedVariantId: "variant-oos",
+      variants: [
+        { id: "variant-oos", name: "100g", sku: "OOS", priceVnd: 270000, availability: "OUT_OF_STOCK" as const },
+        { id: "variant-hidden-avail", name: "Ẩn", sku: "HID", priceVnd: 150000, availability: "HIDDEN" as const },
+      ],
+    };
+    expect(resolveProductCardVariant(allVisibleOosWithHiddenInStock)).toMatchObject({
+      hasPurchasableVariant: false,
+      useMatchedVariant: true,
+      cardVariant: expect.objectContaining({ id: "variant-oos" }),
+    });
+  });
+
+  it("dedupeCuratedSectionProducts giữ variant còn hàng hoặc tối đa 1 fallback cha", () => {
+    const bothCurated = [
+      { ...product, id: "p-both", matchedVariantId: "variant-oos" },
+      { ...product, id: "p-both", matchedVariantId: "variant-available" },
+    ];
+    expect(dedupeCuratedSectionProducts(bothCurated).map((item) => item.matchedVariantId)).toEqual([
+      "variant-available",
+    ]);
+
+    const twoOosCuratedWithInStockSibling = [
+      {
+        ...product,
+        id: "p-fallback",
+        matchedVariantId: "variant-oos-1",
+        variants: [
+          { id: "variant-oos-1", name: "Mâm xôi", sku: "OOS-1", priceVnd: 140000, availability: "OUT_OF_STOCK" as const },
+          { id: "variant-oos-2", name: "Việt quất", sku: "OOS-2", priceVnd: 145000, availability: "OUT_OF_STOCK" as const },
+          { id: "variant-avail", name: "Chuối", sku: "AVAIL", priceVnd: 150000, availability: "AVAILABLE" as const },
+        ],
+      },
+      {
+        ...product,
+        id: "p-fallback",
+        matchedVariantId: "variant-oos-2",
+        variants: [
+          { id: "variant-oos-1", name: "Mâm xôi", sku: "OOS-1", priceVnd: 140000, availability: "OUT_OF_STOCK" as const },
+          { id: "variant-oos-2", name: "Việt quất", sku: "OOS-2", priceVnd: 145000, availability: "OUT_OF_STOCK" as const },
+          { id: "variant-avail", name: "Chuối", sku: "AVAIL", priceVnd: 150000, availability: "AVAILABLE" as const },
+        ],
+      },
+    ];
+    const dedupedFallback = dedupeCuratedSectionProducts(twoOosCuratedWithInStockSibling);
+    expect(dedupedFallback).toHaveLength(1);
+    expect(dedupedFallback[0]?.matchedVariantId).toBe("variant-oos-1");
+
+    const twoInStockCurated = [
+      {
+        ...product,
+        id: "p-multi-avail",
+        matchedVariantId: "variant-avail-1",
+        variants: [
+          { id: "variant-avail-1", name: "Chuối", sku: "AV-1", priceVnd: 140000, availability: "AVAILABLE" as const },
+          { id: "variant-avail-2", name: "Táo", sku: "AV-2", priceVnd: 145000, availability: "AVAILABLE" as const },
+        ],
+      },
+      {
+        ...product,
+        id: "p-multi-avail",
+        matchedVariantId: "variant-avail-2",
+        variants: [
+          { id: "variant-avail-1", name: "Chuối", sku: "AV-1", priceVnd: 140000, availability: "AVAILABLE" as const },
+          { id: "variant-avail-2", name: "Táo", sku: "AV-2", priceVnd: 145000, availability: "AVAILABLE" as const },
+        ],
+      },
+    ];
+    expect(dedupeCuratedSectionProducts(twoInStockCurated).map((item) => item.matchedVariantId)).toEqual([
+      "variant-avail-1",
+      "variant-avail-2",
+    ]);
   });
 
   it("giữ HIDDEN trong enum schema đã có trước feature", () => {

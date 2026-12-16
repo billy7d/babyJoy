@@ -12,13 +12,11 @@ import type { Availability, Product, Variant } from "../lib/catalog";
 import {
   findVariantInProducts,
   formatVnd,
-  getDefaultVariant,
-  getDisplayVariant,
   getMatchedVariant,
   getVariantAvailableQuantity,
   getVariantPrimaryImage,
-  getVariantStatus,
   isVariantPurchasable,
+  resolveProductCardVariant,
 } from "../lib/catalog";
 import { useCatalog } from "../lib/catalog-context";
 import { useCart } from "../lib/cart";
@@ -249,15 +247,15 @@ export function ProductCard({
   priority?: boolean;
 }) {
   const isCombo = product.productType === "COMBO";
-  const matchedVariant = getMatchedVariant(product);
-  const displayVariant = getDisplayVariant(product) ?? matchedVariant;
-  const cardVariant = product.matchedVariantId ? matchedVariant : displayVariant;
-  const visibleVariants = product.variants.filter(
-    (item) => getVariantStatus(item) !== "HIDDEN",
-  );
+  const {
+    visibleVariants,
+    hasPurchasableVariant,
+    cardVariant,
+    useMatchedVariant,
+  } = resolveProductCardVariant(product);
   const unavailable = isCombo
     ? product.status === "HIDDEN" || !product.comboConfig
-    : !cardVariant || !isVariantPurchasable(cardVariant);
+    : !hasPurchasableVariant;
   const variantTags = cardVariant?.tags ?? [];
   const hasVariantTagPayload = cardVariant?.tags !== undefined;
   const cardTags = variantTags.length
@@ -272,9 +270,10 @@ export function ProductCard({
             : []),
           ...product.tags.slice(0, 1).map((name) => ({ name, displayName: name, id: name, showBadge: false })),
         ];
-  const productLink = product.matchedVariantId
-    ? `/product/${product.slug}?variant=${encodeURIComponent(product.matchedVariantId)}`
-    : `/product/${product.slug}`;
+  const productLink =
+    useMatchedVariant && cardVariant
+      ? `/product/${product.slug}?variant=${encodeURIComponent(cardVariant.id)}`
+      : `/product/${product.slug}`;
   const comboDisplayPrices = isCombo
     ? getComboDisplayPrices(
         product.basePriceVnd ?? 0,
@@ -316,14 +315,14 @@ export function ProductCard({
           <Link to={productLink}>
             <h3>{product.name}</h3>
           </Link>
-        {cardVariant && product.matchedVariantId && (
+        {cardVariant && useMatchedVariant && (
           <small className="product-variant-label">
             {cardVariant.name}{cardVariant.packageSize ? ` · ${cardVariant.packageSize}` : ""}
           </small>
         )}
         {!compact && <p>{product.shortDescription}</p>}
         <div className="product-foot">
-          {visibleVariants.length > 1 && !product.matchedVariantId && <small className="price-prefix">Từ</small>}
+          {visibleVariants.length > 1 && !useMatchedVariant && <small className="price-prefix">Từ</small>}
           <span className="product-card-price">
             <Price value={cardPriceVnd} />
             {cardCompareAtPriceVnd !== null && cardCompareAtPriceVnd > cardPriceVnd && (

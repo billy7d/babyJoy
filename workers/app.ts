@@ -1504,6 +1504,21 @@ function buildProductListQuery({
   return { whereSql: where.join(" AND "), values, orderSql };
 }
 
+function isHydratedVariantPurchasable(variant: {
+  status?: string;
+  availability: string;
+  trackInventory?: boolean;
+  availableQuantity?: number;
+}) {
+  const status =
+    variant.status ??
+    (variant.availability === "AVAILABLE" ? "SELLING" : variant.availability);
+  return (
+    status === "SELLING" &&
+    (!variant.trackInventory || (variant.availableQuantity ?? 0) > 0)
+  );
+}
+
 type ProductsPageResult =
   | {
       ok: true;
@@ -1710,19 +1725,23 @@ async function readProductsPageData(
     });
   if (variantTagGroups.length || featuredSystemKey) {
     products.forEach((product) => {
-      const matchedVariant = product.variants.find((variant) =>
-        (!featuredSystemKey ||
-          variant.tags?.some(
-            (tag) =>
-              tag.systemKey === featuredSystemKey ||
-              tag.featuredSectionKey === featuredSystemKey,
-          )) &&
-        variantTagGroups.every((groupTagIds) =>
-          groupTagIds.some((tagId) =>
-            variant.tags?.some((tag) => tag.id === tagId),
+      const matchingVariants = product.variants.filter(
+        (variant) =>
+          (!featuredSystemKey ||
+            variant.tags?.some(
+              (tag) =>
+                tag.systemKey === featuredSystemKey ||
+                tag.featuredSectionKey === featuredSystemKey,
+            )) &&
+          variantTagGroups.every((groupTagIds) =>
+            groupTagIds.some((tagId) =>
+              variant.tags?.some((tag) => tag.id === tagId),
+            ),
           ),
-        ),
       );
+      const matchedVariant =
+        matchingVariants.find(isHydratedVariantPurchasable) ??
+        matchingVariants[0];
       product.matchedVariantId = matchedVariant?.id ?? null;
     });
   } else products.forEach((product) => (product.matchedVariantId = null));
@@ -1948,11 +1967,16 @@ export async function readCuratedVariantsData(env: Env, limit = 4) {
   const tagGroupSchema = await hasTagGroupSchema(env);
   if (!tagGroupSchema)
     return { supported: false, bestSellers: [] as unknown[], mustTry: [] as unknown[] };
-  const [variantRetirementSchema, productTypeSchema] = await Promise.all([
-    hasVariantRetirementSchema(env),
-    hasProductTypeSchema(env),
-  ]);
+  const [inventorySchema, variantRetirementSchema, productTypeSchema] =
+    await Promise.all([
+      hasInventorySchema(env),
+      hasVariantRetirementSchema(env),
+      hasProductTypeSchema(env),
+    ]);
   const cappedLimit = Math.min(Math.max(limit, 1), 12);
+  const purchasableOrderExpr = inventorySchema
+    ? "CASE WHEN pv.availability = 'AVAILABLE' AND (pv.track_inventory = 0 OR pv.stock_on_hand > pv.reserved_quantity) THEN 0 ELSE 1 END"
+    : "CASE WHEN pv.availability = 'AVAILABLE' THEN 0 ELSE 1 END";
   const curatedQuerySql = `SELECT DISTINCT p.id, p.name, p.slug, COALESCE(b.name, p.brand) AS brand,
        p.brand_id AS brandId, b.slug AS brandSlug, p.min_age_months AS minAgeMonths,
        p.is_best_seller AS isBestSeller, p.best_seller_rank AS bestSellerRank,
@@ -1974,7 +1998,7 @@ export async function readCuratedVariantsData(env: Env, limit = 4) {
        AND p.status != 'HIDDEN'
        AND pv.availability != 'HIDDEN'
        ${variantRetirementSchema ? "AND pv.archived_at IS NULL" : ""}
-     ORDER BY pv.sort_order, pv.id
+     ORDER BY ${purchasableOrderExpr}, pv.sort_order, pv.id
      LIMIT ?`;
 
   const [bestSellerResult, mustTryResult] = await batchRead(env.DB, [
@@ -2003,6 +2027,9 @@ export async function readCuratedVariantsData(env: Env, limit = 4) {
         if (!product) return null;
         return {
           ...product,
+          variants: product.variants.filter(
+            (variant) => variant.availability !== "HIDDEN",
+          ),
           matchedVariantId: row.featuredVariantId ?? null,
         };
       })
