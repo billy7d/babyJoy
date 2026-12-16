@@ -41,4 +41,14 @@ describe("storefront nurture pure-design polish & 3-step bar contract", () => {
     expect(polishCss).not.toContain(".storefront-product-media");
     expect(polishCss).not.toMatch(/\.hero\s*\{/);
   });
+
+  it("inline-cart-quantity dùng CSS Grid căn đều hai đầu và giữa trên toàn chiều rộng card", () => {
+    const qtyBlock = polishCss.slice(
+      polishCss.indexOf(".inline-cart-quantity {"),
+      polishCss.indexOf(".inline-cart-quantity strong"),
+    );
+    expect(qtyBlock).toContain("display: grid;");
+    expect(qtyBlock).toMatch(/grid-template-columns:\s*\d+px\s+1fr\s+\d+px;/);
+    expect(qtyBlock).not.toContain("inline-flex");
+  });
 });
