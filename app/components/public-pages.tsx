@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import {
   findVariantInProducts,
@@ -1401,10 +1401,13 @@ export function CategoriesPage() {
                   className="storefront-product-media"
                 />
               </div>
-              <h2>{category.name}</h2>
-              <span>
-                Xem sản phẩm <Icon>arrow_forward</Icon>
-              </span>
+              <div className="category-card-body">
+                <h2>{category.name}</h2>
+                <span className="category-card-cta">
+                  Xem sản phẩm
+                  <Icon className="category-card-arrow">arrow_forward</Icon>
+                </span>
+              </div>
             </Link>
           ))}
         </div>
@@ -2175,6 +2178,43 @@ function useCartProductsHydration(items: CartLine[], hydrated: boolean) {
   return { ready, loading, error, retry };
 }
 
+const CART_PROGRESS_STEPS = [
+  { number: 1, label: "Chọn sản phẩm" },
+  { number: 2, label: "Kiểm tra giỏ hàng" },
+  { number: 3, label: "Gửi qua Messenger" },
+] as const;
+
+/** Chỉ báo trực quan 3 bước đặt hàng (thuần UI, không tương tác). */
+function CartProgressBar({ currentStep }: { currentStep: 2 | 3 }) {
+  return (
+    <div className="cart-progress" aria-label="Tiến trình đặt hàng">
+      {CART_PROGRESS_STEPS.map((step, index) => {
+        const isDone = step.number < currentStep;
+        const isActive = step.number === currentStep;
+        return (
+          <Fragment key={step.number}>
+            {index > 0 && (
+              <div
+                className={`cart-step-line line-${index}${step.number <= currentStep ? " is-done" : ""}`}
+                aria-hidden="true"
+              />
+            )}
+            <div
+              className={`cart-step${isDone ? " is-done" : ""}${isActive ? " is-active" : ""}`}
+              aria-current={isActive ? "step" : undefined}
+            >
+              <span className="cart-step-dot" aria-hidden="true">
+                {isDone ? <Icon>check</Icon> : step.number}
+              </span>
+              <span>{step.label}</span>
+            </div>
+          </Fragment>
+        );
+      })}
+    </div>
+  );
+}
+
 export function CartPage() {
   const cart = useCart();
   const { products } = useCatalog();
@@ -2196,6 +2236,7 @@ export function CartPage() {
   return (
     <PublicShell hideMobileNav>
       <section className="cart-page">
+        {lines.length > 0 && <CartProgressBar currentStep={2} />}
         <div className="cart-heading">
           <div>
             <h1>Giỏ hàng của bạn</h1>
@@ -3487,6 +3528,7 @@ export function CartShareGuidePage() {
         </button>
         <span>Gửi giỏ hàng cho shop</span>
       </header>
+      <CartProgressBar currentStep={3} />
       <div className="cart-guide-layout">
         <section className="cart-guide-instructions">
           <div className={`cart-guide-check ${copied ? "copied" : "failed"}`}>

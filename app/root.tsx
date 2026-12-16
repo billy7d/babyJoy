@@ -21,6 +21,7 @@ import "./product-description.css";
 import "./product-description-heading.css";
 import "./product-detail.css";
 import "./combo.css";
+import "./storefront-nurture-polish.css";
 import { StoreSettingsProvider } from "./lib/store-settings";
 import { ssrCatalogContext } from "./lib/ssr-context";
 
