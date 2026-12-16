@@ -5,6 +5,7 @@ import {
   Outlet,
   Scripts,
   ScrollRestoration,
+  useRouteLoaderData,
 } from "react-router";
 
 import type { Route } from "./+types/root";
@@ -23,31 +24,35 @@ import "./combo.css";
 import { StoreSettingsProvider } from "./lib/store-settings";
 import { ssrCatalogContext } from "./lib/ssr-context";
 
-export const links: Route.LinksFunction = () => [
-  {
-    rel: "icon",
-    href: "/favicon.ico",
-    sizes: "any",
-  },
-  {
-    rel: "icon",
-    type: "image/png",
-    sizes: "32x32",
-    href: "/favicon-32x32.png",
-  },
-  {
-    rel: "apple-touch-icon",
-    sizes: "180x180",
-    href: "/apple-touch-icon.png",
-  },
-];
-
 export function Layout({ children }: { children: React.ReactNode }) {
+  const rootData = useRouteLoaderData<typeof loader>("root");
+  const brandLogoUrl = rootData?.brandLogoUrl ?? null;
   return (
     <html lang="vi">
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
+        {brandLogoUrl ? (
+          <>
+            <link rel="icon" href={brandLogoUrl} />
+            <link rel="apple-touch-icon" href={brandLogoUrl} />
+          </>
+        ) : (
+          <>
+            <link rel="icon" href="/favicon.ico" sizes="any" />
+            <link
+              rel="icon"
+              type="image/png"
+              sizes="32x32"
+              href="/favicon-32x32.png"
+            />
+            <link
+              rel="apple-touch-icon"
+              sizes="180x180"
+              href="/apple-touch-icon.png"
+            />
+          </>
+        )}
         <Meta />
         <Links />
       </head>
@@ -62,10 +67,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
 export async function loader({ context }: Route.LoaderArgs) {
   const ssrCatalog = context.get(ssrCatalogContext);
-  const storeSettings = ssrCatalog
-    ? await ssrCatalog.loadStoreSettings()
-    : null;
-  return { storeSettings };
+  if (!ssrCatalog) return { storeSettings: null, brandLogoUrl: null };
+  const [storeSettings, brandLogoUrl] = await Promise.all([
+    ssrCatalog.loadStoreSettings(),
+    ssrCatalog.loadSellerAvatarUrl(),
+  ]);
+  return { storeSettings, brandLogoUrl };
 }
 
 export function shouldRevalidate() {
@@ -74,7 +81,10 @@ export function shouldRevalidate() {
 
 export default function App({ loaderData }: Route.ComponentProps) {
   return (
-    <StoreSettingsProvider initialSettings={loaderData?.storeSettings}>
+    <StoreSettingsProvider
+      initialSettings={loaderData?.storeSettings}
+      initialBrandLogoUrl={loaderData?.brandLogoUrl}
+    >
       <Outlet />
     </StoreSettingsProvider>
   );

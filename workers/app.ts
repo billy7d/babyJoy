@@ -5252,6 +5252,31 @@ function createSsrCatalogContext(
     if (!bootstrapPromise) bootstrapPromise = readCatalogBootstrapData(env);
     return bootstrapPromise;
   };
+  let sellerAvatarPromise: Promise<string | null> | undefined;
+  const getSellerAvatarUrl = () => {
+    if (!sellerAvatarPromise) {
+      sellerAvatarPromise = (async () => {
+        try {
+          const avatarRow = await env.DB.prepare(
+            "SELECT value FROM app_settings WHERE key = 'seller_avatar_key'",
+          ).first<{ value: string }>();
+          const avatarKey = normalizeR2Key(avatarRow?.value);
+          return avatarKey
+            ? new URL(
+                getProductImageUrl(
+                  avatarKey,
+                  getProductImageUrlStrategy(env.ENVIRONMENT),
+                ),
+                request.url,
+              ).toString()
+            : null;
+        } catch {
+          return null;
+        }
+      })();
+    }
+    return sellerAvatarPromise;
+  };
   return {
     gateVerified,
     async loadStoreSettings() {
@@ -5266,24 +5291,13 @@ function createSsrCatalogContext(
         return null;
       }
     },
+    loadSellerAvatarUrl: getSellerAvatarUrl,
     async loadCartShareMeta() {
       try {
-        const [settings, avatarRow] = await Promise.all([
+        const [settings, sellerAvatarUrl] = await Promise.all([
           loadStoreSettings(env),
-          env.DB.prepare(
-            "SELECT value FROM app_settings WHERE key = 'seller_avatar_key'",
-          ).first<{ value: string }>(),
+          getSellerAvatarUrl(),
         ]);
-        const avatarKey = normalizeR2Key(avatarRow?.value);
-        const sellerAvatarUrl = avatarKey
-          ? new URL(
-              getProductImageUrl(
-                avatarKey,
-                getProductImageUrlStrategy(env.ENVIRONMENT),
-              ),
-              request.url,
-            ).toString()
-          : null;
         return {
           displayName: settings.displayName,
           sellerAvatarUrl,

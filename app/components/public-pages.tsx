@@ -1665,7 +1665,7 @@ export function ProductDetailPage({
   initialNotFound?: boolean;
   initialSlug?: string;
 } = {}) {
-  const { displayName } = useStoreSettings();
+  const { displayName, brandLogoUrl } = useStoreSettings();
   const { mergeProducts } = useCatalog();
   const location = useLocation();
   const slug = decodeURIComponent(
@@ -1867,7 +1867,11 @@ export function ProductDetailPage({
         </button>
         <div className="product-detail-shop">
           <span className="product-detail-avatar">
-            <img src="/images/logo.png" alt="" />
+            <img
+              src={brandLogoUrl || "/images/logo.png"}
+              alt=""
+              className={brandLogoUrl ? "brand-avatar" : undefined}
+            />
           </span>
           <span className="product-detail-shop-name">{displayName}</span>
         </div>
@@ -3106,7 +3110,8 @@ export function PublicCartSharePage({
 }: {
   sellerAvatarUrl?: string | null;
 } = {}) {
-  const { displayName } = useStoreSettings();
+  const { displayName, brandLogoUrl } = useStoreSettings();
+  const resolvedAvatarUrl = sellerAvatarUrl || brandLogoUrl || null;
   const { pathname } = useLocation();
   const token = pathname.split("/").filter(Boolean).at(-1) ?? "";
   const [data, setData] = useState<PublicCartShareDto | null>(null);
@@ -3137,9 +3142,9 @@ export function PublicCartSharePage({
     <main className="public-share-page">
       <Link to="/" className="share-brand" aria-label={`${displayName} - Trang chủ`}>
         <img
-          src={sellerAvatarUrl || "/images/logo.png"}
+          src={resolvedAvatarUrl || "/images/logo.png"}
           alt=""
-          className={sellerAvatarUrl ? "share-brand-avatar" : undefined}
+          className={resolvedAvatarUrl ? "share-brand-avatar" : undefined}
         />
         <span>{displayName}</span>
       </Link>

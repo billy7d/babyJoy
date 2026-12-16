@@ -97,6 +97,15 @@
     object-fit: contain;
   }
 
+  .public-shell-product-detail .product-detail-avatar img.brand-avatar {
+    position: static;
+    top: auto;
+    left: auto;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
   .public-shell-product-detail .product-detail-shop-name {
     min-width: 0;
     overflow: hidden;

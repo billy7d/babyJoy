@@ -28,6 +28,7 @@ export type SsrProductListing = {
 export type SsrCatalogContext = {
   gateVerified: boolean;
   loadStoreSettings: () => Promise<SsrStoreSettings | null>;
+  loadSellerAvatarUrl: () => Promise<string | null>;
   loadCartShareMeta: () => Promise<SsrCartShareMeta>;
   loadHome: () => Promise<{
     bootstrap: CatalogBootstrapPayload;

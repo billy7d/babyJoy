@@ -59,10 +59,14 @@ export function Icon({
 }
 
 export function Logo() {
-  const { displayName } = useStoreSettings();
+  const { displayName, brandLogoUrl } = useStoreSettings();
   return (
     <Link to="/" className="brand" aria-label={`${displayName} - Trang chủ`}>
-      <img src="/images/logo.png" alt="" />
+      <img
+        src={brandLogoUrl || "/images/logo.png"}
+        alt=""
+        className={brandLogoUrl ? "brand-avatar" : undefined}
+      />
       <span>{displayName}</span>
     </Link>
   );

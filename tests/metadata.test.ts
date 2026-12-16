@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { RouterContextProvider } from "react-router";
+import { loader as rootLoader } from "../app/root";
 import { meta as homeMeta } from "../app/routes/home";
 import { meta as siteMeta } from "../app/routes/site";
 import {
@@ -106,5 +108,46 @@ describe("public social share metadata", () => {
         sellerAvatarUrl: "https://images.metraphuong.com/products/2026-08-28/avatar.jpg",
       },
     });
+  });
+
+  it("rootLoader trả brandLogoUrl từ ảnh đại diện người bán và fallback về favicon/logo mặc định", async () => {
+    const loadStoreSettings = vi.fn(async () => ({
+      displayName: "Shop Trà Phương",
+      contactEmail: "hello@example.com",
+      contactPhone: "0900000000",
+    }));
+    const loadSellerAvatarUrl = vi.fn(
+      async () => "https://images.metraphuong.com/products/2026-08-28/avatar.jpg",
+    );
+    const context = new RouterContextProvider();
+    context.set(ssrCatalogContext, {
+      gateVerified: true,
+      loadStoreSettings,
+      loadSellerAvatarUrl,
+    } as unknown as SsrCatalogContext);
+
+    const result = await rootLoader({
+      request: new Request("https://metraphuong.com/"),
+      context,
+      params: {},
+    } as Parameters<typeof rootLoader>[0]);
+    expect(loadStoreSettings).toHaveBeenCalledTimes(1);
+    expect(loadSellerAvatarUrl).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({
+      storeSettings: {
+        displayName: "Shop Trà Phương",
+        contactEmail: "hello@example.com",
+        contactPhone: "0900000000",
+      },
+      brandLogoUrl: "https://images.metraphuong.com/products/2026-08-28/avatar.jpg",
+    });
+
+    const rootSource = readFileSync("app/root.tsx", "utf8");
+    const uiSource = readFileSync("app/components/ui.tsx", "utf8");
+    const publicPagesSource = readFileSync("app/components/public-pages.tsx", "utf8");
+    expect(rootSource).toContain("href={brandLogoUrl}");
+    expect(rootSource).toContain('href="/favicon.ico"');
+    expect(uiSource).toContain('brandLogoUrl || "/images/logo.png"');
+    expect(publicPagesSource).toContain('brandLogoUrl || "/images/logo.png"');
   });
 });

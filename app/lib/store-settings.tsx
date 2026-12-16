@@ -18,12 +18,14 @@ type StoreSettingsResponse = {
 };
 
 export type StoreSettingsContextValue = StoreSettings & {
+  brandLogoUrl: string | null;
   loading: boolean;
   error: boolean;
 };
 
 const defaultContextValue: StoreSettingsContextValue = {
   ...DEFAULT_STORE_SETTINGS,
+  brandLogoUrl: null,
   loading: true,
   error: false,
 };
@@ -89,9 +91,11 @@ export async function saveAdminStoreSettings(
 export function StoreSettingsProvider({
   children,
   initialSettings,
+  initialBrandLogoUrl,
 }: {
   children: React.ReactNode;
   initialSettings?: Partial<StoreSettings> | null;
+  initialBrandLogoUrl?: string | null;
 }) {
   const hasInitialSettings = Boolean(
     initialSettings && isStoreSettings(withStoreSettingsFallback(initialSettings)),
@@ -131,7 +135,14 @@ export function StoreSettingsProvider({
   }, []);
 
   return (
-    <StoreSettingsContext.Provider value={{ ...settings, loading, error }}>
+    <StoreSettingsContext.Provider
+      value={{
+        ...settings,
+        brandLogoUrl: initialBrandLogoUrl ?? null,
+        loading,
+        error,
+      }}
+    >
       {children}
     </StoreSettingsContext.Provider>
   );
