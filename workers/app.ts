@@ -1826,6 +1826,122 @@ async function getProduct(
   return json({ data: result.data });
 }
 
+function parseLookupIds(value: unknown): string[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 50) return null;
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") return null;
+    const normalized = item.trim();
+    if (!normalized || normalized.length > MAX_CATALOG_TEXT_LENGTH) return null;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    ids.push(normalized);
+  }
+  return ids;
+}
+
+/** Tra cứu danh sách sản phẩm công khai theo variantIds/productIds (dùng để hydrate giỏ hàng). */
+async function lookupProducts(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext,
+  preauthorizedStorefront?: AccessSessionAuthorization,
+) {
+  try {
+    await consumeRateLimit(env, request, "products-lookup", 120, {
+      storefrontSessionId: preauthorizedStorefront?.session?.id,
+    });
+  } catch (caught) {
+    if (caught instanceof RateLimitError)
+      return error(caught.code, caught.message, caught.status);
+    throw caught;
+  }
+  let value: unknown;
+  try {
+    value = await readBoundedJson(request);
+  } catch {
+    return error("VALIDATION_ERROR", "Yêu cầu tra cứu sản phẩm chưa hợp lệ.", 422);
+  }
+  if (!value || typeof value !== "object")
+    return error("VALIDATION_ERROR", "Yêu cầu tra cứu sản phẩm chưa hợp lệ.", 422);
+  const payload = value as Record<string, unknown>;
+  const variantIds = parseLookupIds(payload.variantIds);
+  const productIds = parseLookupIds(payload.productIds);
+  if (!variantIds || !productIds || variantIds.length + productIds.length > 50)
+    return error("VALIDATION_ERROR", "Danh sách mã sản phẩm hoặc phân loại chưa hợp lệ.", 422);
+  if (!variantIds.length && !productIds.length)
+    return json({ success: true, data: [] });
+
+  await scheduleReadOnlyReservationCleanup(
+    env,
+    cleanupExpiredReservations,
+    ctx,
+  );
+  const [productTypeSchema, variantRetirementSchema] = await Promise.all([
+    hasProductTypeSchema(env),
+    hasVariantRetirementSchema(env),
+  ]);
+  const targetProductIds = new Set(productIds);
+  if (variantIds.length) {
+    const variantPlaceholders = variantIds.map(() => "?").join(",");
+    const variantProductRows = await env.DB.prepare(
+      `SELECT DISTINCT product_id AS productId
+       FROM product_variants
+       WHERE id IN (${variantPlaceholders})
+         AND availability != 'HIDDEN'${variantRetirementSchema ? " AND archived_at IS NULL" : ""}`,
+    )
+      .bind(...variantIds)
+      .all<{ productId: string }>();
+    for (const row of variantProductRows.results) {
+      if (row.productId) targetProductIds.add(row.productId);
+    }
+  }
+  if (!targetProductIds.size)
+    return json({ success: true, data: [] });
+
+  const resolvedProductIds = [...targetProductIds];
+  const productPlaceholders = resolvedProductIds.map(() => "?").join(",");
+  const rowsResult = await env.DB.prepare(
+    `SELECT p.id, p.name, p.slug, COALESCE(b.name, p.brand) AS brand,
+       p.brand_id AS brandId, b.slug AS brandSlug, p.min_age_months AS minAgeMonths,
+       p.is_best_seller AS isBestSeller, p.best_seller_rank AS bestSellerRank,
+       ${productTypeSchema ? "COALESCE(p.product_type, 'STANDARD')" : "'STANDARD'"} AS productType,
+       ${productTypeSchema ? "p.base_price_vnd" : "NULL"} AS basePriceVnd,
+       p.short_description AS shortDescription,
+       '' AS description, p.status, p.featured, p.sort_order AS sortOrder,
+       NULL AS categorySlug
+     FROM products p LEFT JOIN brands b ON b.id = p.brand_id
+     WHERE p.id IN (${productPlaceholders}) AND p.status != 'HIDDEN'`,
+  )
+    .bind(...resolvedProductIds)
+    .all<ProductRow>();
+
+  if (!rowsResult.results.length)
+    return json({ success: true, data: [] });
+
+  const hydrated = await hydrateProducts(
+    rowsResult.results,
+    env,
+    getProductImageUrlStrategy(env.ENVIRONMENT),
+    false,
+  );
+  const visibleProducts = hydrated
+    .filter(
+      (product) =>
+        product.productType !== "COMBO" ||
+        Boolean((product as { comboConfig?: unknown }).comboConfig),
+    )
+    .map((product) => ({
+      ...product,
+      variants: product.variants.filter(
+        (variant) => variant.availability !== "HIDDEN",
+      ),
+    }));
+  return json({ success: true, data: visibleProducts });
+}
+
 type CuratedVariantRow = ProductRow & { featuredVariantId: string };
 
 export async function readCuratedVariantsData(env: Env, limit = 4) {
@@ -4602,6 +4718,8 @@ async function handleApi(
     (path === "/api/products" || path === "/api/search")
   )
     return listProducts(request, env, false, ctx);
+  if (request.method === "POST" && path === "/api/products/lookup")
+    return lookupProducts(request, env, ctx, preauthorizedStorefront);
   if (request.method === "GET" && path.startsWith("/api/products/"))
     return getProduct(
       decodeURIComponent(path.slice(14)),

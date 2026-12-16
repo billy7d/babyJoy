@@ -95,6 +95,7 @@ export function useCartPromotionEvaluation(
     comboSelection?: ComboSelection;
   }>,
   hydrated: boolean,
+  enabled = true,
 ) {
   const requestItems = useMemo(
     () =>
@@ -127,7 +128,7 @@ export function useCartPromotionEvaluation(
     if (!hydrated) return;
     const requestGeneration = generation.current + 1;
     generation.current = requestGeneration;
-    if (!requestItems.length) {
+    if (!enabled || !requestItems.length) {
       setData(null);
       setQuoteFingerprint(null);
       setLoading(false);
@@ -177,11 +178,12 @@ export function useCartPromotionEvaluation(
     return () => {
       controller.abort();
     };
-  }, [hydrated, requestItems, signature]);
+  }, [enabled, hydrated, requestItems, signature]);
 
   // Chỉ cho phép consumer dùng quote khi fingerprint hiện tại vẫn khớp request mới nhất.
   const quoteReady = Boolean(
-    data &&
+    enabled &&
+      data &&
       quoteFingerprint === signature &&
       !loading &&
       !error,

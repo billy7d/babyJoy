@@ -60,8 +60,10 @@ type MobileFilterSelection = {
 const legacyAgeFilterOptions = ["6", "7", "10", "12"];
 import {
   buildProductListUrl,
+  collectCartLookupIds,
   loadProductBySlug,
   loadProductPage,
+  loadProductsByLookup,
   loadCuratedVariants,
   ProductNotFoundError,
   normalizeLegacyTagOptions,
@@ -135,6 +137,7 @@ import {
 } from "../../shared/reservation";
 import { FREE_SHIPPING_LABEL } from "../../shared/promotions";
 import {
+  calculateComboSalePrice,
   formatComboGroupSelectionRule,
   getComboDisplayPrices,
   validateComboSelection,
@@ -2090,12 +2093,97 @@ export function ProductDetailPage({
   );
 }
 
+function useCartProductsHydration(items: CartLine[], hydrated: boolean) {
+  const { reconcileLookupProducts } = useCatalog();
+  const lookup = useMemo(() => collectCartLookupIds(items), [items]);
+  const [resolvedTokens, setResolvedTokens] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+
+  const unresolvedVariantIds = useMemo(
+    () => lookup.variantIds.filter((id) => !resolvedTokens.has(`v:${id}`)),
+    [lookup.variantIds, resolvedTokens],
+  );
+  const unresolvedProductIds = useMemo(
+    () => lookup.productIds.filter((id) => !resolvedTokens.has(`p:${id}`)),
+    [lookup.productIds, resolvedTokens],
+  );
+  const unresolvedKey = useMemo(
+    () => JSON.stringify({ v: unresolvedVariantIds, p: unresolvedProductIds }),
+    [unresolvedVariantIds, unresolvedProductIds],
+  );
+
+  useEffect(() => {
+    if (!hydrated) return;
+    if (!unresolvedVariantIds.length && !unresolvedProductIds.length) {
+      setError("");
+      return;
+    }
+    let cancelled = false;
+    const controller = new AbortController();
+    setError("");
+    void loadProductsByLookup(
+      {
+        variantIds: unresolvedVariantIds,
+        productIds: unresolvedProductIds,
+      },
+      fetch,
+      undefined,
+      controller.signal,
+    )
+      .then((loadedProducts) => {
+        if (cancelled || controller.signal.aborted) return;
+        reconcileLookupProducts(
+          {
+            variantIds: unresolvedVariantIds,
+            productIds: unresolvedProductIds,
+          },
+          loadedProducts,
+        );
+        setResolvedTokens((current) => {
+          const next = new Set(current);
+          unresolvedVariantIds.forEach((id) => next.add(`v:${id}`));
+          unresolvedProductIds.forEach((id) => next.add(`p:${id}`));
+          return next;
+        });
+        setError("");
+      })
+      .catch(() => {
+        if (cancelled || controller.signal.aborted) return;
+        setError("Chưa thể kiểm tra tình trạng sản phẩm trong giỏ.");
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [hydrated, unresolvedKey, attempt, reconcileLookupProducts]);
+
+  const hasUnresolved =
+    unresolvedVariantIds.length > 0 || unresolvedProductIds.length > 0;
+  const ready = hydrated && !error && !hasUnresolved;
+  const loading = hydrated && hasUnresolved && !error;
+  const retry = () => {
+    setError("");
+    setAttempt((current) => current + 1);
+  };
+  return { ready, loading, error, retry };
+}
+
 export function CartPage() {
   const cart = useCart();
   const { products } = useCatalog();
   const { displayName } = useStoreSettings();
+  const cartProducts = useCartProductsHydration(cart.items, cart.hydrated);
   const lines = cartDetails(cart.items, products);
-  const promotion = useCartPromotionEvaluation(cart.items, cart.hydrated);
+  const hasUnavailableLine = lines.some((line) => line.unavailable);
+  const hasInsufficientStockLine = lines.some((line) => line.insufficientStock);
+  const promotion = useCartPromotionEvaluation(
+    cart.items,
+    cart.hydrated,
+    cartProducts.ready && !hasUnavailableLine && !hasInsufficientStockLine,
+  );
   const authoritativePromotion = promotion.quoteReady ? promotion.data : null;
   const evaluatedByVariant = new Map(
     authoritativePromotion?.items.map((item) => [item.variantId, item]) ?? [],
@@ -2125,12 +2213,15 @@ export function CartPage() {
         ) : (
           <div className="cart-layout">
             <div className="cart-items">
-              {lines.map(({ product, variant, quantity, lineTotal, unavailable, imageKey, imageUrl, lineType, comboSelection }) => {
+              {lines.map(({ product, variant, quantity, lineTotal, unavailable, insufficientStock, maxAvailableQuantity, imageKey, imageUrl, lineType, comboSelection }) => {
                 const evaluated = evaluatedByVariant.get(variant.id);
                 const shownLineTotal = evaluated?.lineTotalVnd ?? lineTotal;
+                const showUnavailable = cartProducts.ready && unavailable;
+                const showInsufficientStock =
+                  cartProducts.ready && !showUnavailable && insufficientStock;
                 return (
                   <article
-                    className={`cart-item ${unavailable ? "cart-item-unavailable" : ""}`}
+                    className={`cart-item ${showUnavailable || showInsufficientStock ? "cart-item-unavailable" : ""}`}
                     key={variant.id}
                   >
                     <ProductImage
@@ -2157,9 +2248,16 @@ export function CartPage() {
                             : "Các món cố định trong Combo"}
                         </p>
                       )}
-                      {unavailable && (
+                      {showUnavailable && (
                         <p className="form-error" role="alert">
                           {lineType === "COMBO" ? "Combo này" : "Phân loại này"} không còn khả dụng. Bạn có thể xóa khỏi giỏ hàng.
+                        </p>
+                      )}
+                      {showInsufficientStock && (
+                        <p className="form-error" role="alert">
+                          {maxAvailableQuantity !== null
+                            ? `Số lượng vượt tồn kho hiện có (chỉ còn ${maxAvailableQuantity}). Vui lòng giảm số lượng.`
+                            : "Số lượng vượt tồn kho hiện có. Vui lòng giảm số lượng."}
                         </p>
                       )}
                       <button
@@ -2191,8 +2289,8 @@ export function CartPage() {
                     <QuantityStepper
                       variantId={variant.id}
                       value={quantity}
-                      availability={variant.availability}
-                      maxQuantity={getVariantAvailableQuantity(variant)}
+                      availability={showUnavailable ? "OUT_OF_STOCK" : variant.availability}
+                      maxQuantity={maxAvailableQuantity}
                     />
                     <div className="line-total">
                       <span>Thành tiền</span>
@@ -2227,6 +2325,10 @@ export function CartPage() {
               quoteReady={promotion.quoteReady}
               promotionLoading={promotion.loading}
               promotionError={promotion.error}
+              catalogReady={cartProducts.ready}
+              catalogLoading={cartProducts.loading}
+              catalogError={cartProducts.error}
+              onRetryCatalog={cartProducts.retry}
             />
           </div>
         )}
@@ -2248,15 +2350,25 @@ function CartSummary({
   quoteReady,
   promotionLoading,
   promotionError,
+  catalogReady,
+  catalogLoading,
+  catalogError,
+  onRetryCatalog,
 }: {
   lines: ReturnType<typeof cartDetails>;
   promotion: CartPromotionResult | null;
   quoteReady: boolean;
   promotionLoading: boolean;
   promotionError: string;
+  catalogReady: boolean;
+  catalogLoading: boolean;
+  catalogError: string;
+  onRetryCatalog: () => void;
 }) {
   const cart = useCart();
   const checkoutConfig = useCheckoutConfig();
+  const hasUnavailable = lines.some((line) => line.unavailable);
+  const hasInsufficientStock = lines.some((line) => line.insufficientStock);
   const subtotalVnd = quoteReady ? promotion?.subtotalVnd ?? 0 : 0;
   const finalTotalVnd = quoteReady ? promotion?.finalTotalVnd ?? 0 : 0;
   const isFreeShippingApplied = (
@@ -2332,12 +2444,30 @@ function CartSummary({
       {quoteReady && promotion?.progress.length ? (
         <PromotionProgressGroup progress={promotion.progress} />
       ) : null}
+      {catalogLoading && (
+        <p className="promotion-loading" role="status">
+          <Icon>sync</Icon> Đang kiểm tra tình trạng sản phẩm...
+        </p>
+      )}
+      {catalogError && (
+        <div className="info-box" role="alert">
+          <Icon>error</Icon>
+          <span>{catalogError}</span>
+          <button
+            className="btn secondary-btn"
+            type="button"
+            onClick={onRetryCatalog}
+          >
+            Thử lại
+          </button>
+        </div>
+      )}
       {promotionLoading && (
         <p className="promotion-loading" role="status">
           <Icon>sync</Icon> Đang kiểm tra khuyến mãi...
         </p>
       )}
-      {promotionError && (
+      {promotionError && (!catalogReady || (!hasUnavailable && !hasInsufficientStock)) && (
         <p className="info-box" role="status">
           <Icon>info</Icon> Chưa thể tải ưu đãi mới nhất. Khi chốt giỏ hàng, hệ thống sẽ kiểm tra lại.
         </p>
@@ -2348,9 +2478,16 @@ function CartSummary({
           seller={checkoutConfig.seller}
           reservationMinutes={checkoutConfig.reservationMinutes}
           quoteReady={quoteReady}
+          catalogReady={catalogReady}
+          catalogError={catalogError}
         />
       ) : checkoutConfig?.messengerCheckoutEnabled === true ? (
-        <MessengerCheckoutControls lines={lines} quoteReady={quoteReady} />
+        <MessengerCheckoutControls
+          lines={lines}
+          quoteReady={quoteReady}
+          catalogReady={catalogReady}
+          catalogError={catalogError}
+        />
       ) : checkoutConfig ? (
         <p className="info-box">
           <Icon>info</Icon>Kênh xác nhận giỏ hàng hiện chưa sẵn sàng. Vui lòng
@@ -2477,13 +2614,24 @@ function findCurrentCartPrice(
 function cartRequestItemFromLine(line: CartLine, products: Product[]) {
   if (line.lineType === "COMBO") {
     const comboProduct = products.find((product) => product.id === line.comboProductId);
+    const selection = line.comboSelection ?? { items: [] };
+    const validation = comboProduct?.comboConfig
+      ? validateComboSelection(comboProduct.comboConfig, selection)
+      : null;
+    const livePrice =
+      comboProduct && validation?.ok
+        ? calculateComboSalePrice(
+            comboProduct.basePriceVnd ?? 0,
+            validation.priceAdjustment,
+          )
+        : line.priceVnd;
     return {
       lineType: "COMBO" as const,
       comboProductId: line.comboProductId ?? line.productId ?? "",
       comboVersion: line.comboVersion ?? comboProduct?.comboConfig?.configVersion ?? 1,
-      selection: line.comboSelection ?? { items: [] },
+      selection,
       quantity: line.quantity,
-      displayedPrice: line.priceVnd,
+      displayedPrice: livePrice,
     };
   }
   return {
@@ -2498,11 +2646,15 @@ function DirectSellerShareControls({
   seller,
   reservationMinutes,
   quoteReady,
+  catalogReady,
+  catalogError,
 }: {
   lines: ReturnType<typeof cartDetails>;
   seller: SellerContact | null;
   reservationMinutes: number;
   quoteReady: boolean;
+  catalogReady: boolean;
+  catalogError: string;
 }) {
   const cart = useCart();
   const { products } = useCatalog();
@@ -2514,6 +2666,7 @@ function DirectSellerShareControls({
   const [priceChanges, setPriceChanges] = useState<PriceChange[]>([]);
   const stale = Boolean(prepared && prepared.fingerprint !== fingerprint);
   const hasUnavailable = lines.some((line) => line.unavailable);
+  const hasInsufficientStock = lines.some((line) => line.insufficientStock);
 
   const showGuide = async (value: PreparedCartShare) => {
     const copied = await copyCartText(value.share.copyText);
@@ -2533,10 +2686,14 @@ function DirectSellerShareControls({
     setMessage("");
     setPriceChanges([]);
     try {
+      if (!catalogReady)
+        throw new Error(catalogError || "Đang kiểm tra tình trạng sản phẩm trong giỏ.");
       if (!quoteReady) throw new Error("Đang chờ báo giá chính xác từ hệ thống.");
       if (!lines.length) throw new Error("Giỏ hàng đang trống.");
       if (hasUnavailable)
         throw new Error("Có phân loại không còn khả dụng. Vui lòng xóa khỏi giỏ hàng.");
+      if (hasInsufficientStock)
+        throw new Error("Có sản phẩm vượt tồn kho khả dụng. Vui lòng giảm số lượng.");
       if (!seller) throw new Error("Người bán chưa được cấu hình.");
       const result = await prepareCartShareWithRecovery({
         fingerprint,
@@ -2580,7 +2737,7 @@ function DirectSellerShareControls({
     }
   };
 
-  if (!prepared || stale || hasUnavailable || !quoteReady) {
+  if (!prepared || stale || !catalogReady || hasUnavailable || hasInsufficientStock || !quoteReady) {
     return (
       <div className="direct-share-checkout">
         <p className="direct-share-help">
@@ -2596,9 +2753,14 @@ function DirectSellerShareControls({
             Giỏ hàng đã thay đổi. Vui lòng chốt lại trước khi gửi.
           </p>
         )}
-        {hasUnavailable && (
+        {catalogReady && hasUnavailable && (
           <p className="share-warning" role="alert">
             Có phân loại không còn khả dụng. Vui lòng xóa khỏi giỏ hàng trước khi chốt.
+          </p>
+        )}
+        {catalogReady && !hasUnavailable && hasInsufficientStock && (
+          <p className="share-warning" role="alert">
+            Có sản phẩm vượt tồn kho khả dụng. Vui lòng giảm số lượng trước khi chốt.
           </p>
         )}
         {message && <p className="form-error">{message}</p>}
@@ -2630,10 +2792,10 @@ function DirectSellerShareControls({
           <button
             className="btn primary direct-prepare"
             type="button"
-            disabled={busy || hasUnavailable || !quoteReady}
+            disabled={busy || !catalogReady || Boolean(catalogError) || hasUnavailable || hasInsufficientStock || !quoteReady}
             onClick={() => void prepare(false, stale)}
           >
-            {busy ? "ĐANG KIỂM TRA..." : "CHỐT GIỎ HÀNG"}
+            {busy || (!catalogReady && !catalogError) ? "ĐANG KIỂM TRA..." : "CHỐT GIỎ HÀNG"}
             <Icon className="mobile-only cart-checkout-arrow">arrow_forward</Icon>
           </button>
         </div>
@@ -2671,9 +2833,13 @@ type MessengerStartResult = {
 function MessengerCheckoutControls({
   lines,
   quoteReady,
+  catalogReady,
+  catalogError,
 }: {
   lines: ReturnType<typeof cartDetails>;
   quoteReady: boolean;
+  catalogReady: boolean;
+  catalogError: string;
 }) {
   const { displayName } = useStoreSettings();
   const cart = useCart();
@@ -2689,6 +2855,7 @@ function MessengerCheckoutControls({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const hasUnavailable = lines.some((line) => line.unavailable);
+  const hasInsufficientStock = lines.some((line) => line.insufficientStock);
 
   const completeSentCart = (value: PendingMessengerCart) => {
     // Chỉ xóa đúng snapshot đã submit; thay đổi mới của khách luôn được giữ lại.
@@ -2750,7 +2917,7 @@ function MessengerCheckoutControls({
 
   const openMessenger = (url: string) => {
     // Điều hướng same-tab ổn định trên cả mobile và desktop, không phụ thuộc popup.
-    if (hasUnavailable || !quoteReady) return;
+    if (!catalogReady || hasUnavailable || hasInsufficientStock || !quoteReady) return;
     window.location.assign(url);
   };
 
@@ -2758,10 +2925,14 @@ function MessengerCheckoutControls({
     setBusy(true);
     setMessage("");
     try {
+      if (!catalogReady)
+        throw new Error(catalogError || "Đang kiểm tra tình trạng sản phẩm trong giỏ.");
       if (!quoteReady) throw new Error("Đang chờ báo giá chính xác từ hệ thống.");
       if (!lines.length) throw new Error("Giỏ hàng đang trống.");
       if (hasUnavailable)
         throw new Error("Có phân loại không còn khả dụng. Vui lòng xóa khỏi giỏ hàng.");
+      if (hasInsufficientStock)
+        throw new Error("Có sản phẩm vượt tồn kho khả dụng. Vui lòng giảm số lượng.");
       if (forceNew) {
         clearPendingMessengerCart();
         setPending(null);
@@ -2824,9 +2995,13 @@ function MessengerCheckoutControls({
                 ? `${displayName} đang gửi giỏ hàng`
                 : "Đang chờ xác nhận trên Messenger"}
         </b>
-        {hasUnavailable ? (
+        {catalogReady && hasUnavailable ? (
           <p className="form-error" role="alert">
             Phiên này có phân loại không còn khả dụng. Vui lòng quay lại giỏ hàng và xóa dòng đó.
+          </p>
+        ) : catalogReady && hasInsufficientStock ? (
+          <p className="form-error" role="alert">
+            Có sản phẩm vượt tồn kho khả dụng. Vui lòng quay lại giỏ hàng và giảm số lượng.
           </p>
         ) : !expired && (
           <p>
@@ -2836,12 +3011,12 @@ function MessengerCheckoutControls({
         )}
         {message && <p className="form-error">{message}</p>}
         {expired ? (
-          <button className="btn primary" disabled={busy || !quoteReady} onClick={() => void start(true)}>
+          <button className="btn primary" disabled={busy || !catalogReady || Boolean(catalogError) || !quoteReady} onClick={() => void start(true)}>
             XÁC NHẬN LẠI
           </button>
         ) : (
           <div className="messenger-actions">
-            <button className="btn primary" disabled={hasUnavailable || !quoteReady} onClick={() => openMessenger(pending.messengerUrl)}>
+            <button className="btn primary" disabled={!catalogReady || Boolean(catalogError) || hasUnavailable || hasInsufficientStock || !quoteReady} onClick={() => openMessenger(pending.messengerUrl)}>
               MỞ MESSENGER
             </button>
             <button className="btn secondary-btn" disabled={busy} onClick={() => void checkStatus()}>
@@ -2860,14 +3035,19 @@ function MessengerCheckoutControls({
         Messenger.
       </p>
       {message && <p className="form-error">{message}</p>}
-      {hasUnavailable && (
+      {catalogReady && hasUnavailable && (
         <p className="share-warning" role="alert">
           Có phân loại không còn khả dụng. Vui lòng xóa khỏi giỏ hàng trước khi gửi.
         </p>
       )}
+      {catalogReady && !hasUnavailable && hasInsufficientStock && (
+        <p className="share-warning" role="alert">
+          Có sản phẩm vượt tồn kho khả dụng. Vui lòng giảm số lượng trước khi gửi.
+        </p>
+      )}
       <div className="mobile-cart-checkout-dock">
-        <button className="btn primary" type="button" disabled={busy || hasUnavailable || !quoteReady} onClick={() => void start()}>
-          {busy ? "ĐANG TẠO PHIÊN..." : "XÁC NHẬN QUA MESSENGER"} <Icon>send</Icon>
+        <button className="btn primary" type="button" disabled={busy || !catalogReady || Boolean(catalogError) || hasUnavailable || hasInsufficientStock || !quoteReady} onClick={() => void start()}>
+          {busy ? "ĐANG TẠO PHIÊN..." : !catalogReady && !catalogError ? "ĐANG KIỂM TRA..." : "XÁC NHẬN QUA MESSENGER"} <Icon>send</Icon>
         </button>
       </div>
     </div>
@@ -3047,6 +3227,7 @@ export function CartShareGuidePage() {
   const navigate = useNavigate();
   const cart = useCart();
   const { products } = useCatalog();
+  const cartProducts = useCartProductsHydration(cart.items, cart.hydrated);
   const code = decodeURIComponent(
     useLocation().pathname.split("/").filter(Boolean).at(-1) ?? "",
   );
@@ -3092,8 +3273,8 @@ export function CartShareGuidePage() {
     );
   };
 
-  // Chờ CartProvider đọc localStorage trước khi kết luận snapshot đã cũ.
-  if (!loaded || !cart.hydrated)
+  // Chờ CartProvider đọc localStorage và hydrate thông tin sản phẩm trước khi kết luận snapshot đã cũ/hỏng.
+  if (!loaded || !cart.hydrated || (cart.items.length > 0 && cartProducts.loading))
     return <main className="cart-guide-loading">Đang mở hướng dẫn…</main>;
   if (!prepared) {
     return (
@@ -3115,6 +3296,21 @@ export function CartShareGuidePage() {
           </p>
         )}
         <Link className="btn primary" to="/cart">Quay lại giỏ hàng</Link>
+      </main>
+    );
+  }
+  if (cart.items.length > 0 && cartProducts.error) {
+    return (
+      <main className="cart-guide-unavailable">
+        <Icon>wifi_off</Icon>
+        <h1>Chưa thể kiểm tra tình trạng sản phẩm trong giỏ</h1>
+        <p>{cartProducts.error}</p>
+        <div className="cart-guide-actions">
+          <button className="btn primary" type="button" onClick={cartProducts.retry}>
+            Thử lại
+          </button>
+          <Link className="btn secondary-btn" to="/cart">QUAY LẠI GIỎ HÀNG</Link>
+        </div>
       </main>
     );
   }

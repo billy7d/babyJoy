@@ -40,6 +40,7 @@ type ComboGroupRow = {
   itemDisplayOrder: number | null;
   productId: string | null;
   productName: string | null;
+  productStatus: string | null;
   variantName: string | null;
   packageSize: string | null;
   sku: string | null;
@@ -193,6 +194,7 @@ function mapConfigRows(config: ComboConfigRow, rows: ComboGroupRow[]) {
       displayOrder: Number(row.itemDisplayOrder ?? 0),
       productId: row.productId ?? undefined,
       productName: row.productName ?? undefined,
+      productStatus: row.productStatus ?? undefined,
       variantName: row.variantName
         ? `${row.variantName}${row.packageSize ? ` · ${row.packageSize}` : ""}`
         : undefined,
@@ -253,8 +255,8 @@ export async function getComboConfig(
         ORDER BY pi.sort_order, pi.created_at, pi.id LIMIT 1)`;
   const packageSelect = variantMediaSchema ? "v.package_size" : "''";
   const inventorySelect = inventorySchema
-    ? "v.track_inventory, v.stock_on_hand, v.reserved_quantity"
-    : "0, 0, 0";
+    ? "v.track_inventory AS trackInventory, v.stock_on_hand AS stockOnHand, v.reserved_quantity AS reservedQuantity"
+    : "0 AS trackInventory, 0 AS stockOnHand, 0 AS reservedQuantity";
   const rows = await env.DB.prepare(
     `SELECT g.id AS groupId, g.combo_product_id AS comboProductId,
        g.name AS groupName, g.description AS groupDescription,
@@ -264,7 +266,7 @@ export async function getComboConfig(
        i.id AS itemId, i.variant_id AS variantId, i.fixed_quantity AS fixedQuantity,
        i.min_quantity AS minQuantity, i.max_quantity AS maxQuantity,
        i.price_adjustment AS priceAdjustment, i.display_order AS itemDisplayOrder,
-       v.product_id AS productId, p.name AS productName, v.name AS variantName,
+       v.product_id AS productId, p.name AS productName, p.status AS productStatus, v.name AS variantName,
        ${packageSelect} AS packageSize, v.sku, v.availability,
        ${inventorySelect}, ${imageSelect} AS imageKey
      FROM combo_groups g
@@ -325,7 +327,7 @@ export async function getComboConfigs(
          i.id AS itemId, i.variant_id AS variantId, i.fixed_quantity AS fixedQuantity,
          i.min_quantity AS minQuantity, i.max_quantity AS maxQuantity,
          i.price_adjustment AS priceAdjustment, i.display_order AS itemDisplayOrder,
-         v.product_id AS productId, p.name AS productName, v.name AS variantName,
+         v.product_id AS productId, p.name AS productName, p.status AS productStatus, v.name AS variantName,
          ${packageSelect} AS packageSize, v.sku, v.availability,
          ${inventorySelect}, ${imageSelect} AS imageKey
        FROM combo_groups g

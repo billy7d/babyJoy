@@ -15,6 +15,7 @@ import {
   getDefaultVariant,
   getDisplayVariant,
   getMatchedVariant,
+  getVariantAvailableQuantity,
   getVariantPrimaryImage,
   getVariantStatus,
   isVariantPurchasable,
@@ -24,7 +25,12 @@ import { useCart } from "../lib/cart";
 import { ProductImage } from "./product-image";
 import type { CartLine } from "../lib/cart";
 import { PRODUCT_IMAGE_PLACEHOLDER } from "../../shared/images";
-import { getComboDisplayPrices } from "../../shared/combos";
+import {
+  calculateComboSalePrice,
+  getComboDisplayPrices,
+  validateComboConfig,
+  validateComboSelection,
+} from "../../shared/combos";
 import { useStoreSettings } from "../lib/store-settings";
 import {
   buildCronHealthData,
@@ -668,20 +674,150 @@ export function cartDetails(
   items: CartLine[],
   products: Product[],
 ) {
-  return items.flatMap((line) => {
+  type TrackedVariantDemand = {
+    variantId: string;
+    quantity: number;
+    availableQuantity: number;
+  };
+  const totalDemandByVariant = new Map<string, number>();
+  const availableByVariant = new Map<string, number>();
+  const rowDemands: TrackedVariantDemand[][] = [];
+
+  const rows = items.flatMap((line) => {
     if (line.lineType === "COMBO") {
-      const combo = products.find((product) => product.id === line.comboProductId);
+      const combo =
+        products.find(
+          (product) =>
+            product.id === line.comboProductId && product.productType === "COMBO",
+        ) ?? products.find((product) => product.id === line.comboProductId);
+      if (combo?.comboConfig) {
+        const configValid = validateComboConfig(combo.comboConfig).ok;
+        const versionMatches =
+          (line.comboVersion === undefined ||
+            line.comboVersion === combo.comboConfig.configVersion) &&
+          (line.comboSelection?.configVersion === undefined ||
+            line.comboSelection.configVersion === combo.comboConfig.configVersion);
+        const selectionValidation = validateComboSelection(
+          combo.comboConfig,
+          line.comboSelection,
+        );
+        const groupItemById = new Map(
+          combo.comboConfig.groups.flatMap((group) =>
+            group.items.map((item) => [item.id, item] as const),
+          ),
+        );
+        let componentUnavailable = false;
+        const perComboVariantDemand = new Map<string, number>();
+        const trackedAvailableByVariant = new Map<string, number>();
+        for (const component of selectionValidation.components) {
+          const groupItem = groupItemById.get(component.groupItemId);
+          if (
+            !groupItem ||
+            (groupItem.availability !== undefined &&
+              groupItem.availability !== "AVAILABLE") ||
+            (groupItem.productStatus !== undefined &&
+              groupItem.productStatus !== "AVAILABLE")
+          ) {
+            componentUnavailable = true;
+          }
+          perComboVariantDemand.set(
+            component.variantId,
+            (perComboVariantDemand.get(component.variantId) ?? 0) +
+              component.quantity,
+          );
+          if (
+            groupItem?.availableQuantity !== null &&
+            groupItem?.availableQuantity !== undefined
+          ) {
+            const existingAvail = trackedAvailableByVariant.get(
+              component.variantId,
+            );
+            trackedAvailableByVariant.set(
+              component.variantId,
+              existingAvail === undefined
+                ? groupItem.availableQuantity
+                : Math.min(existingAvail, groupItem.availableQuantity),
+            );
+          }
+        }
+        let maxComboQty: number | null = null;
+        for (const [componentVariantId, availableQty] of trackedAvailableByVariant) {
+          const perComboQty = perComboVariantDemand.get(componentVariantId) ?? 0;
+          if (perComboQty <= 0) continue;
+          const possible = Math.floor(availableQty / perComboQty);
+          maxComboQty =
+            maxComboQty === null ? possible : Math.min(maxComboQty, possible);
+        }
+        const comboUnavailable =
+          (combo.status !== undefined && combo.status !== "AVAILABLE") ||
+          !configValid ||
+          !versionMatches ||
+          !selectionValidation.ok ||
+          componentUnavailable ||
+          (maxComboQty !== null && maxComboQty < 1);
+        const livePriceVnd = selectionValidation.ok
+          ? calculateComboSalePrice(
+              combo.basePriceVnd ?? 0,
+              selectionValidation.priceAdjustment,
+            )
+          : (line.priceVnd ?? combo.basePriceVnd ?? 0);
+        const insufficientStock =
+          !comboUnavailable && maxComboQty !== null && line.quantity > maxComboQty;
+        const variant: Variant = {
+          id: line.variantId,
+          name: line.variantName ?? "Combo",
+          sku: line.sku ?? "",
+          priceVnd: livePriceVnd,
+          availability: comboUnavailable
+            ? combo.status === "OUT_OF_STOCK"
+              ? "OUT_OF_STOCK"
+              : "HIDDEN"
+            : "AVAILABLE",
+        };
+        const demands: TrackedVariantDemand[] = [];
+        if (!comboUnavailable) {
+          for (const [componentVariantId, availableQty] of trackedAvailableByVariant) {
+            const perComboQty = perComboVariantDemand.get(componentVariantId) ?? 0;
+            const totalQty = perComboQty * line.quantity;
+            if (totalQty > 0) {
+              demands.push({
+                variantId: componentVariantId,
+                quantity: totalQty,
+                availableQuantity: availableQty,
+              });
+              totalDemandByVariant.set(
+                componentVariantId,
+                (totalDemandByVariant.get(componentVariantId) ?? 0) + totalQty,
+              );
+              const prevAvail = availableByVariant.get(componentVariantId);
+              availableByVariant.set(
+                componentVariantId,
+                prevAvail === undefined
+                  ? availableQty
+                  : Math.min(prevAvail, availableQty),
+              );
+            }
+          }
+        }
+        rowDemands.push(demands);
+        return [
+          {
+            product: combo,
+            variant,
+            ...line,
+            unavailable: comboUnavailable,
+            insufficientStock,
+            maxAvailableQuantity: maxComboQty,
+            lineTotal: variant.priceVnd * line.quantity,
+          },
+        ];
+      }
       const variant: Variant = {
         id: line.variantId,
         name: line.variantName ?? "Combo",
         sku: line.sku ?? "",
         priceVnd: line.priceVnd ?? combo?.basePriceVnd ?? 0,
-        availability:
-          combo?.status === "HIDDEN" || !combo?.comboConfig
-            ? "HIDDEN"
-            : combo.status === "OUT_OF_STOCK"
-              ? "OUT_OF_STOCK"
-              : "AVAILABLE",
+        availability: combo?.status === "OUT_OF_STOCK" ? "OUT_OF_STOCK" : "HIDDEN",
       };
       const product: Product = combo ?? {
         id: line.comboProductId ?? line.productId ?? `removed-${line.variantId}`,
@@ -698,24 +834,59 @@ export function cartDetails(
         productType: "COMBO",
         basePriceVnd: line.priceVnd ?? 0,
       };
-      return [{
-        product,
-        variant,
-        ...line,
-        unavailable: variant.availability !== "AVAILABLE",
-        lineTotal: variant.priceVnd * line.quantity,
-      }];
+      rowDemands.push([]);
+      return [
+        {
+          product,
+          variant,
+          ...line,
+          unavailable: true,
+          insufficientStock: false,
+          maxAvailableQuantity: null as number | null,
+          lineTotal: variant.priceVnd * line.quantity,
+        },
+      ];
     }
     const found = findVariantInProducts(products, line.variantId);
-    if (found)
+    if (found) {
+      const productUnavailable =
+        found.product.status !== undefined &&
+        found.product.status !== "AVAILABLE";
+      const unavailable = productUnavailable || !isVariantPurchasable(found.variant);
+      const availableQty = getVariantAvailableQuantity(found.variant);
+      const insufficientStock =
+        !unavailable && availableQty !== null && line.quantity > availableQty;
+      const demands: TrackedVariantDemand[] = [];
+      if (!unavailable && availableQty !== null) {
+        demands.push({
+          variantId: found.variant.id,
+          quantity: line.quantity,
+          availableQuantity: availableQty,
+        });
+        totalDemandByVariant.set(
+          found.variant.id,
+          (totalDemandByVariant.get(found.variant.id) ?? 0) + line.quantity,
+        );
+        const prevAvail = availableByVariant.get(found.variant.id);
+        availableByVariant.set(
+          found.variant.id,
+          prevAvail === undefined
+            ? availableQty
+            : Math.min(prevAvail, availableQty),
+        );
+      }
+      rowDemands.push(demands);
       return [
         {
           ...found,
           ...line,
-          unavailable: !isVariantPurchasable(found.variant),
+          unavailable,
+          insufficientStock,
+          maxAvailableQuantity: availableQty,
           lineTotal: found.variant.priceVnd * line.quantity,
         },
       ];
+    }
     const variant = {
       id: line.variantId,
       name: line.variantName ?? "Phân loại không còn tồn tại",
@@ -736,14 +907,28 @@ export function cartDetails(
       tags: [],
       variants: [variant],
     };
+    rowDemands.push([]);
     return [
       {
         product,
         variant,
         ...line,
         unavailable: true,
+        insufficientStock: false,
+        maxAvailableQuantity: null as number | null,
         lineTotal: variant.priceVnd * line.quantity,
       },
     ];
+  });
+
+  return rows.map((row, index) => {
+    const exceedsAggregateStock = rowDemands[index]?.some((demand) => {
+      const total = totalDemandByVariant.get(demand.variantId) ?? 0;
+      const available = availableByVariant.get(demand.variantId) ?? demand.availableQuantity;
+      return total > available;
+    });
+    return exceedsAggregateStock && !row.unavailable
+      ? { ...row, insufficientStock: true }
+      : row;
   });
 }

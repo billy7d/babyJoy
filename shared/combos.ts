@@ -22,6 +22,7 @@ export type ComboGroupItem = {
   displayOrder: number;
   productId?: string;
   productName?: string;
+  productStatus?: string;
   variantName?: string;
   sku?: string | null;
   imageKey?: string | null;

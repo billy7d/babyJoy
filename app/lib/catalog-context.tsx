@@ -302,6 +302,10 @@ type CatalogContextValue = {
   loading: boolean;
   refresh: () => Promise<void>;
   mergeProducts: (products: Product[]) => void;
+  reconcileLookupProducts: (
+    queried: { variantIds: string[]; productIds: string[] },
+    nextProducts: Product[],
+  ) => void;
 };
 
 // Giữ bộ lọc tĩnh khi chạy offline; khi API trả về mảng rỗng thì phải tin dữ liệu D1.
@@ -515,6 +519,84 @@ export async function loadProductBySlug(
   if (!body.data || typeof body.data !== "object")
     throw new Error("PRODUCT_DETAIL_INVALID_RESPONSE");
   return mapApiProduct(body.data);
+}
+
+export type CartLookupTarget = {
+  variantId: string;
+  lineType?: "STANDARD" | "COMBO";
+  comboProductId?: string;
+  productId?: string;
+};
+
+/** Tách ID phân loại thường và ID combo duy nhất để hydrate giỏ hàng từ server. */
+export function collectCartLookupIds(items: CartLookupTarget[]) {
+  const variantIds = new Set<string>();
+  const productIds = new Set<string>();
+  for (const item of items) {
+    if (item.lineType === "COMBO") {
+      const productId = (item.comboProductId ?? item.productId ?? "").trim();
+      if (productId) productIds.add(productId);
+      continue;
+    }
+    const variantId = item.variantId.trim();
+    if (variantId) variantIds.add(variantId);
+  }
+  return {
+    variantIds: [...variantIds].sort(),
+    productIds: [...productIds].sort(),
+  };
+}
+
+function normalizeLookupIds(ids: string[] | undefined) {
+  return [...new Set((ids ?? []).map((id) => id.trim()).filter(Boolean))];
+}
+
+/** Tải thông tin mới nhất của các sản phẩm đang nằm trong giỏ hàng theo lô tối đa 50 ID. */
+export async function loadProductsByLookup(
+  lookup: { variantIds?: string[]; productIds?: string[] },
+  fetcher: CatalogFetcher = fetch,
+  onAccessRequired?: AccessRedirect,
+  signal?: AbortSignal,
+): Promise<Product[]> {
+  const variantIds = normalizeLookupIds(lookup.variantIds);
+  const productIds = normalizeLookupIds(lookup.productIds);
+  if (!variantIds.length && !productIds.length) return [];
+
+  const chunks: Array<{ variantIds: string[]; productIds: string[] }> = [];
+  let vIndex = 0;
+  let pIndex = 0;
+  while (vIndex < variantIds.length || pIndex < productIds.length) {
+    const vTake = Math.min(50, variantIds.length - vIndex);
+    const pTake = Math.min(50 - vTake, productIds.length - pIndex);
+    chunks.push({
+      variantIds: variantIds.slice(vIndex, vIndex + vTake),
+      productIds: productIds.slice(pIndex, pIndex + pTake),
+    });
+    vIndex += vTake;
+    pIndex += pTake;
+  }
+
+  const byId = new Map<string, Product>();
+  for (const chunk of chunks) {
+    const response = await fetcher("/api/products/lookup", {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(chunk),
+      signal,
+    });
+    redirectForCatalogAccess(response, onAccessRequired);
+    if (!response.ok) throw new Error("PRODUCT_LOOKUP_FAILED");
+    const body = (await response.json()) as { data?: ApiProduct[] };
+    if (!Array.isArray(body.data))
+      throw new Error("PRODUCT_LOOKUP_INVALID_RESPONSE");
+    body.data.map(mapApiProduct).forEach((product) => {
+      byId.set(product.id, product);
+    });
+  }
+  return [...byId.values()];
 }
 
 export async function loadCuratedVariants(
@@ -742,6 +824,36 @@ export async function loadCatalogBootstrap(
   });
 }
 
+/** Đồng bộ snapshot catalog theo kết quả tra cứu: cập nhật bản mới và gỡ sản phẩm/biến thể đã bị ẩn hoặc xóa. */
+export function reconcileCatalogLookupProducts(
+  current: Product[],
+  queried: { variantIds: string[]; productIds: string[] },
+  nextProducts: Product[],
+): Product[] {
+  const returnedIds = new Set(nextProducts.map((product) => product.id));
+  const queriedProductIds = new Set(queried.productIds);
+  const queriedVariantIds = new Set(queried.variantIds);
+
+  const retained: Product[] = [];
+  for (const product of current) {
+    if (returnedIds.has(product.id)) continue;
+    if (queriedProductIds.has(product.id)) continue;
+    if (product.variants.some((variant) => queriedVariantIds.has(variant.id))) {
+      const remainingVariants = product.variants.filter(
+        (variant) => !queriedVariantIds.has(variant.id),
+      );
+      if (remainingVariants.length > 0)
+        retained.push({ ...product, variants: remainingVariants });
+      continue;
+    }
+    retained.push(product);
+  }
+
+  const byId = new Map(retained.map((product) => [product.id, product]));
+  nextProducts.forEach((product) => byId.set(product.id, product));
+  return [...byId.values()];
+}
+
 export function CatalogProvider({
   children,
   initialBootstrap,
@@ -820,6 +932,18 @@ export function CatalogProvider({
     });
   }, []);
 
+  const reconcileLookupProducts = useCallback(
+    (
+      queried: { variantIds: string[]; productIds: string[] },
+      nextProducts: Product[],
+    ) => {
+      setCatalogProducts((current) =>
+        reconcileCatalogLookupProducts(current, queried, nextProducts),
+      );
+    },
+    [],
+  );
+
   useEffect(() => {
     if (initialMapped) return;
     void refresh();
@@ -836,6 +960,7 @@ export function CatalogProvider({
       loading,
       refresh,
       mergeProducts,
+      reconcileLookupProducts,
     }),
     [
       catalogProducts,
@@ -848,6 +973,7 @@ export function CatalogProvider({
       loading,
       refresh,
       mergeProducts,
+      reconcileLookupProducts,
     ],
   );
   return (
